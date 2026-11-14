@@ -5,7 +5,7 @@ import sys
 def build_parser() -> argparse.ArgumentParser:
     """Build and configure the CLI argument parser."""
     parser = argparse.ArgumentParser(
-        description="Snitch (AuthMatrix MVP) - Автоматичний пошук вразливостей BOLA/BFLA"
+        description="Snitch - Automatic Vulnerability Scanning BOLA/BFLA"
     )
     subparsers = parser.add_subparsers(dest="command", help="Available commands")
     subparsers.required = True

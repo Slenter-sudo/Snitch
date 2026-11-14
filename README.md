@@ -78,14 +78,14 @@ Each item has:
 - object, action, route, method, role, intended: copied from intended_matrix.json
 - status: the verdict. The viewer colors the cell from this field.
 - http_status: the number the server answered with, for example 200 or 403. It is null if there was no answer.
-- secret_found: true if the secret we planted (MARKER-xxxx) showed up in the response
+- secret_found: true if the secret we planted (MARKER-xxxx) showed up in the response. secret_found only means a breach when the intended value is DENY.
 - breach: true when the status is BREACH
 - poc: the proof
 
 The three possible statuses:
 - BREACH: access that should have been blocked really happened. Either the planted secret leaked or an object was changed.
 - SAFE: the result matched the intention. Forbidden access was blocked, or allowed access worked.
-- UNKNOWN: the cell could not be tested, for example because no matching object was found. It is shown in grey and never hidden.
+- UNKNOWN: the cell could not be tested or low-confidence cell, for example because no matching object was found. It is shown in grey and never hidden.
 
 Note that status and http_status are two different things. Status is our verdict. http_status is only the raw number from the server.
 
