@@ -85,7 +85,7 @@ Each item has:
 The three possible statuses:
 - BREACH: access that should have been blocked really happened. Either the planted secret leaked or an object was changed.
 - SAFE: the result matched the intention. Forbidden access was blocked, or allowed access worked.
-- UNKNOWN: the cell could not be tested or low-confidence cell, for example because no matching object was found. It is shown in grey and never hidden.
+- UNKNOWN: the cell was not tested, or its result cannot be trusted. For example, no matching object was found, or the LLM's confidence was low. It is shown in grey and never hidden.
 
 Note that status and http_status are two different things. Status is our verdict. http_status is only the raw number from the server.
 
