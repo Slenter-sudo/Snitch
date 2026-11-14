@@ -219,3 +219,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+
+facts.json
+results.json
+intended_matrix.json
