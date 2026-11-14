@@ -1,0 +1,12 @@
+[
+    {
+        "object": "Invoice",
+        "role": "userB",
+        "action": "read",
+        "instead": "DENY",
+        "status": 200,
+        "secret_found": true,
+        "breach": true,
+        "poc": "curl -X GET http://localhost:8000/invoices/1 -H 'Authorization: Bearer userB_token'"
+    }
+]
