@@ -8,7 +8,7 @@ def main():
 
     run_parser = subparser.add_parser("run", help="Run authorization check")
     run_parser.add_argument("--repo", required=True, help="Path to the target repository")
-    run_parser.add_argument("--url", required=True, help="URL of thr running application")
+    run_parser.add_argument("--url", required=True, help="URL of the running application")
     args = parser.parse_args()
 
     if args.command == "run":

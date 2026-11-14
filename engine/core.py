@@ -24,7 +24,7 @@ def run_herdcoded_engine():
         "object": "Invoice",
         "role": "userB",
         "action": "read",
-        "instead": "DENY",
+        "intended": "DENY",
         "status": mock_status_code,
         "secret_found": True if verdict == "BREACH" else False,
         "breach": True if verdict == "BREACH" else False,
