@@ -1,0 +1,87 @@
+[
+    {
+        "object": "Invoice",
+        "action": "read",
+        "route": "/invoices/{id}",
+        "method": "GET",
+        "role": "owner",
+        "intended": "ALLOW",
+        "status": "SAFE",
+        "http_status": 200,
+        "secret_found": true,
+        "breach": false,
+        "poc": {
+            "curl": "",
+            "response": "",
+            "fix": ""
+        }
+    },
+    {
+        "object": "Invoice",
+        "action": "read",
+        "route": "/invoices/{id}",
+        "method": "GET",
+        "role": "other",
+        "intended": "DENY",
+        "status": "BREACH",
+        "http_status": 200,
+        "secret_found": true,
+        "breach": true,
+        "poc": {
+            "curl": "curl -X GET http://localhost:8000/invoices/1 -H 'Authorization: Bearer <other_token>'",
+            "response": "{\"id\":1,\"owner_id\":1,\"note\":\"MARKER-a1b2\"}",
+            "fix": ""
+        }
+    },
+    {
+        "object": "Invoice",
+        "action": "read",
+        "route": "/invoices/{id}",
+        "method": "GET",
+        "role": "anon",
+        "intended": "DENY",
+        "status": "SAFE",
+        "http_status": 401,
+        "secret_found": false,
+        "breach": false,
+        "poc": {
+            "curl": "",
+            "response": "",
+            "fix": ""
+        }
+    },
+    {
+        "object": "Invoice",
+        "action": "delete",
+        "route": "/invoices/{id}",
+        "method": "DELETE",
+        "role": "admin",
+        "intended": "ALLOW",
+        "status": "UNKNOWN",
+        "http_status": null,
+        "secret_found": false,
+        "breach": false,
+        "poc": {
+            "curl": "",
+            "response": "",
+            "fix": ""
+        }
+    },
+    {
+        "object": "User",
+        "action": "update_role",
+        "route": "/users/{user_id}/role",
+        "method": "PUT",
+        "role": "other",
+        "intended": "DENY",
+        "status": "BREACH",
+        "http_status": 200,
+        "secret_found": false,
+        "breach": true,
+        "poc": {
+            "curl": "curl -X PUT http://localhost:8000/users/2/role -H 'Authorization: Bearer <other_token>' -d '{\"role\":\"admin\"}'",
+            "response": "{\"id\":2,\"role\":\"admin\"}",
+            "fix": ""
+        }
+    }
+]

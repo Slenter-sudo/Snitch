@@ -1,8 +1,10 @@
+import ast
 import dataclasses
 import functools
 import inspect
 import json
 import os
+import re
 from collections.abc import Sequence
 from typing import Annotated, Any, Union, get_args, get_origin
 
@@ -13,6 +15,31 @@ from pydantic import BaseModel
 OWNERSHIP_FIELD_CANDIDATES = ("owner_id", "user_id", "tenant_id")
 HTTP_METHOD_ORDER = {"GET": 0, "POST": 1, "PUT": 2, "PATCH": 3, "DELETE": 4}
 IGNORED_HTTP_METHODS = {"HEAD", "OPTIONS"}
+ROUTE_DECORATOR_METHODS = {"get": "GET", "post": "POST", "put": "PUT", "patch": "PATCH", "delete": "DELETE"}
+NON_BODY_PARAM_CALLS = {"Depends", "Security", "Header", "Query", "Path", "Cookie", "Form", "File"}
+REQUEST_DTO_SUFFIXES = ("Body", "Request", "Response", "Schema", "Create", "Update", "Out")
+PYDANTIC_BASE_NAMES = {"BaseModel", "SQLModel"}
+ORM_BASE_NAMES = {"Base", "DeclarativeBase", "SQLModel"}
+PATH_PARAM_PATTERN = re.compile(r"\{([^{}:]+)(?::[^{}]+)?\}")
+IGNORED_REPO_DIRS = {
+    ".git",
+    "__pycache__",
+    "venv",
+    ".venv",
+    "env",
+    "tests",
+    "extractor",
+    "inference",
+    "provisioner",
+    "engine",
+    "oracle",
+    "reporter",
+    "viewer",
+    "contracts",
+    "demo",
+    "output",
+    "node_modules",
+}
 
 
 def _extract_model_fields(model_cls: type) -> list[str]:
@@ -86,6 +113,19 @@ def _unwrap_annotation(annotation: Any) -> Any:
     return annotation
 
 
+def _is_depends_param(param: inspect.Parameter, dep_names: set[str]) -> bool:
+    """Return True if a route parameter is a FastAPI Depends/Security dependency."""
+    if param.name in dep_names:
+        return True
+    if hasattr(param.default, "dependency"):
+        return True
+    if get_origin(param.annotation) is Annotated:
+        for meta in get_args(param.annotation)[1:]:
+            if hasattr(meta, "dependency"):
+                return True
+    return False
+
+
 def _extract_request_model(route: APIRoute) -> str | None:
     """Extract the request body Pydantic model name for an APIRoute, if any."""
     body_field = getattr(route, "body_field", None)
@@ -102,7 +142,15 @@ def _extract_request_model(route: APIRoute) -> str | None:
     except (TypeError, ValueError):
         return None
 
+    dep_names = {
+        dep.name
+        for dep in getattr(route.dependant, "dependencies", ())
+        if getattr(dep, "name", None)
+    }
+
     for param in signature.parameters.values():
+        if _is_depends_param(param, dep_names):
+            continue
         annotation = _unwrap_annotation(param.annotation)
         if isinstance(annotation, type) and issubclass(annotation, BaseModel):
             return annotation.__name__
@@ -111,26 +159,46 @@ def _extract_request_model(route: APIRoute) -> str | None:
 
 
 def _callable_name(func: Any) -> str:
-    """Return a stable, human-readable name for a dependency callable."""
+    """Return a readable name for a guard callable, including factory args like require_role('admin')."""
     while isinstance(func, functools.partial):
         func = func.func
+
+    qualname = getattr(func, "__qualname__", "") or ""
+    closure = getattr(func, "__closure__", None)
+    if ".<locals>." in qualname and closure:
+        scalar_args = [
+            repr(cell.cell_contents)
+            for cell in closure
+            if isinstance(cell.cell_contents, (str, int, float, bool))
+        ]
+        if scalar_args:
+            outer_prefix = qualname.rsplit(".<locals>.", 1)[0]
+            outer_name = outer_prefix.rsplit(".", 1)[-1]
+            return f"{outer_name}({', '.join(scalar_args)})"
+
     name = getattr(func, "__name__", None)
     if name:
         return name
     return type(func).__name__
 
 
+def _collect_guards_recursive(
+    dependant: Any, guards: list[str], seen: set[str]
+) -> None:
+    """Recursively collect unique guard names from a FastAPI Dependant tree."""
+    for dep in getattr(dependant, "dependencies", ()):
+        if dep.call is not None:
+            guard_name = _callable_name(dep.call)
+            if guard_name not in seen:
+                seen.add(guard_name)
+                guards.append(guard_name)
+        _collect_guards_recursive(dep, guards, seen)
+
+
 def _extract_guards(route: APIRoute) -> list[str]:
-    """Collect unique dependency guard names declared on the route."""
+    """Collect unique dependency guard names declared on the route and sub-dependencies."""
     guards: list[str] = []
-    seen: set[str] = set()
-    for dep in route.dependant.dependencies:
-        if dep.call is None:
-            continue
-        guard_name = _callable_name(dep.call)
-        if guard_name not in seen:
-            seen.add(guard_name)
-            guards.append(guard_name)
+    _collect_guards_recursive(route.dependant, guards, set())
     return guards
 
 
@@ -176,6 +244,14 @@ def _relative_path(file_path: str) -> str:
     return rel.replace("\\", "/")
 
 
+def _safe_getsourcefile(obj: Any) -> str | None:
+    """Safely return inspect.getsourcefile(obj) without raising TypeError."""
+    try:
+        return inspect.getsourcefile(obj)
+    except TypeError:
+        return None
+
+
 def _resolve_entry_path(app: FastAPI, entry: str | None) -> str:
     """Determine the relative entry file path for the target FastAPI application."""
     if entry:
@@ -183,7 +259,7 @@ def _resolve_entry_path(app: FastAPI, entry: str | None) -> str:
 
     for route in app.routes:
         if isinstance(route, APIRoute):
-            src_file = inspect.getsourcefile(route.endpoint)
+            src_file = _safe_getsourcefile(route.endpoint)
             if src_file:
                 return _relative_path(src_file)
 
@@ -192,7 +268,7 @@ def _resolve_entry_path(app: FastAPI, entry: str | None) -> str:
 
 def _resolve_source(route: APIRoute, default_entry: str) -> str:
     """Resolve '<file>:<line>' source location for a route endpoint."""
-    src_file = inspect.getsourcefile(route.endpoint)
+    src_file = _safe_getsourcefile(route.endpoint)
     display_file = _relative_path(src_file) if src_file else default_entry
     try:
         _, lineno = inspect.getsourcelines(route.endpoint)
@@ -208,6 +284,20 @@ def _ordered_methods(route: APIRoute) -> list[str]:
     if not filtered:
         filtered = list(raw_methods)
     return sorted(filtered, key=lambda m: (HTTP_METHOD_ORDER.get(m, 99), m))
+
+
+def _write_facts(facts: dict[str, Any], output_file: str) -> dict[str, Any]:
+    """Write extracted facts to JSON and return the dictionary."""
+    output_dir = os.path.dirname(output_file)
+    if output_dir:
+        os.makedirs(output_dir, exist_ok=True)
+
+    with open(output_file, "w", encoding="utf-8") as f:
+        json.dump(facts, f, indent=4, ensure_ascii=False)
+
+    routes_count = len(facts.get("routes", []))
+    print(f"{routes_count} routes were found. The data has been saved to {output_file}")
+    return facts
 
 
 def extract_routes_to_facts(
@@ -255,18 +345,12 @@ def extract_routes_to_facts(
         "routes": routes_data,
     }
 
-    output_dir = os.path.dirname(output_file)
-    if output_dir:
-        os.makedirs(output_dir, exist_ok=True)
-
-    with open(output_file, "w", encoding="utf-8") as f:
-        json.dump(facts, f, indent=4, ensure_ascii=False)
-
-    print(f"{len(routes_data)} routes were found. The data has been saved to {output_file}")
-    return facts
+    return _write_facts(facts, output_file)
 
 
-if __name__ == "__main__":
+def build_mock_target() -> tuple[FastAPI, list[type], str]:
+    """Build an in-memory FastAPI target matching the contracts/facts.example.json layout."""
+
     class Invoice:
         id: int
         owner_id: int
@@ -322,4 +406,618 @@ if __name__ == "__main__":
     def update_role(user_id: int, body: RoleBody, user=Depends(get_current_user)):
         pass
 
-    extract_routes_to_facts(mock_app, models=[Invoice, User])
+    return mock_app, [Invoice, User], "target_app/main.py"
+
+
+def _file_declares_fastapi_app(file_path: str) -> bool:
+    """Return True if the Python file appears to instantiate FastAPI()."""
+    try:
+        with open(file_path, "r", encoding="utf-8") as f:
+            source = f.read()
+    except OSError:
+        return False
+
+    if "FastAPI" not in source:
+        return False
+
+    try:
+        tree = ast.parse(source, filename=file_path)
+    except SyntaxError:
+        return False
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            func = node.func
+            if (isinstance(func, ast.Name) and func.id == "FastAPI") or (
+                isinstance(func, ast.Attribute) and func.attr == "FastAPI"
+            ):
+                return True
+    return False
+
+
+def _ast_node_name(node: ast.AST | None) -> str | None:
+    """Return the unqualified identifier name for a Name or Attribute AST node."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return None
+
+
+def _is_ast_none(node: ast.AST) -> bool:
+    """Return True when an AST node represents None."""
+    return (isinstance(node, ast.Constant) and node.value is None) or (
+        isinstance(node, ast.Name) and node.id == "None"
+    )
+
+
+def _flatten_bitor(node: ast.AST) -> list[ast.AST]:
+    """Flatten nested X | Y BitOr AST nodes into a list of operand nodes."""
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        return _flatten_bitor(node.left) + _flatten_bitor(node.right)
+    return [node]
+
+
+def _parse_repo_files(candidate_file: str, repo_abs: str) -> list[tuple[str, ast.Module]]:
+    """Parse candidate_file first and other local Python files without importing code."""
+    candidate_abs = os.path.abspath(candidate_file)
+    try:
+        with open(candidate_abs, "r", encoding="utf-8") as f:
+            candidate_tree = ast.parse(f.read(), filename=candidate_abs)
+    except (OSError, SyntaxError, UnicodeDecodeError) as exc:
+        print(f"Warning: failed to parse target from {candidate_file}: {exc}")
+        return []
+
+    parsed: list[tuple[str, ast.Module]] = [(candidate_abs, candidate_tree)]
+    seen = {candidate_abs}
+    candidate_dir = os.path.dirname(candidate_abs)
+
+    if os.path.isdir(candidate_dir):
+        for root, dirs, files in os.walk(candidate_dir):
+            dirs[:] = sorted(d for d in dirs if d not in IGNORED_REPO_DIRS)
+            for filename in sorted(files):
+                if not filename.endswith(".py"):
+                    continue
+                full_abs = os.path.abspath(os.path.join(root, filename))
+                if full_abs in seen:
+                    continue
+                seen.add(full_abs)
+                try:
+                    with open(full_abs, "r", encoding="utf-8") as f:
+                        tree = ast.parse(f.read(), filename=full_abs)
+                except (OSError, SyntaxError, UnicodeDecodeError):
+                    continue
+                parsed.append((full_abs, tree))
+
+    return parsed
+
+
+def _ast_unwrap_type_name(node: ast.AST | None) -> str | None:
+    """Unwrap Annotated / Optional / Union / BitOr type annotations to a class name."""
+    if node is None:
+        return None
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        try:
+            node = ast.parse(node.value, mode="eval").body
+        except SyntaxError:
+            return None
+    if isinstance(node, ast.Subscript):
+        base_name = _ast_node_name(node.value)
+        if base_name == "Annotated":
+            if isinstance(node.slice, ast.Tuple) and node.slice.elts:
+                return _ast_unwrap_type_name(node.slice.elts[0])
+            return _ast_unwrap_type_name(node.slice)
+        if base_name == "Optional":
+            return _ast_unwrap_type_name(node.slice)
+        if base_name == "Union":
+            elts = (
+                list(node.slice.elts)
+                if isinstance(node.slice, ast.Tuple)
+                else [node.slice]
+            )
+            non_none = [elt for elt in elts if not _is_ast_none(elt)]
+            if len(non_none) == 1:
+                return _ast_unwrap_type_name(non_none[0])
+        return None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        non_none = [part for part in _flatten_bitor(node) if not _is_ast_none(part)]
+        if len(non_none) == 1:
+            return _ast_unwrap_type_name(non_none[0])
+        return None
+    return _ast_node_name(node)
+
+
+def _ast_format_dependency_target(target: ast.AST | None) -> str | None:
+    """Format a dependency callable or factory expression AST node as a guard string."""
+    if target is None:
+        return None
+    if isinstance(target, (ast.Name, ast.Attribute)):
+        return _ast_node_name(target)
+    if isinstance(target, ast.Call):
+        outer_name = _ast_node_name(target.func)
+        if not outer_name:
+            return None
+        scalar_args = [
+            repr(arg.value)
+            for arg in target.args
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, (str, int, float, bool))
+        ]
+        for kw in target.keywords:
+            if isinstance(kw.value, ast.Constant) and isinstance(
+                kw.value.value, (str, int, float, bool)
+            ):
+                scalar_args.append(repr(kw.value.value))
+        if scalar_args:
+            return f"{outer_name}({', '.join(scalar_args)})"
+        return outer_name
+    return None
+
+
+def _ast_extract_depends_call(node: ast.AST | None) -> str | None:
+    """Detect Depends(...) or Security(...) in a default expression or Annotated annotation."""
+    if node is None:
+        return None
+    if isinstance(node, ast.Call) and _ast_node_name(node.func) in ("Depends", "Security"):
+        target = node.args[0] if node.args else next(
+            (kw.value for kw in node.keywords if kw.arg == "dependency"), None
+        )
+        return _ast_format_dependency_target(target)
+    if (
+        isinstance(node, ast.Subscript)
+        and _ast_node_name(node.value) == "Annotated"
+        and isinstance(node.slice, ast.Tuple)
+    ):
+        for meta in node.slice.elts[1:]:
+            dep = _ast_extract_depends_call(meta)
+            if dep:
+                return dep
+    return None
+
+
+def _ast_extract_param_depends_calls(
+    default_node: ast.AST | None, annotation_node: ast.AST | None
+) -> list[str]:
+    """Collect all Depends/Security guard names attached to a function parameter."""
+    deps: list[str] = []
+    if dep := _ast_extract_depends_call(default_node):
+        deps.append(dep)
+    if (
+        isinstance(annotation_node, ast.Subscript)
+        and _ast_node_name(annotation_node.value) == "Annotated"
+        and isinstance(annotation_node.slice, ast.Tuple)
+    ):
+        for meta in annotation_node.slice.elts[1:]:
+            if dep := _ast_extract_depends_call(meta):
+                deps.append(dep)
+    return deps
+
+
+def _ast_is_non_body_param(
+    default_node: ast.AST | None, annotation_node: ast.AST | None
+) -> bool:
+    """Return True when a parameter uses Depends, Security, Header, Query, Path, Cookie, Form, or File."""
+    if isinstance(default_node, ast.Call) and _ast_node_name(default_node.func) in NON_BODY_PARAM_CALLS:
+        return True
+    if (
+        isinstance(annotation_node, ast.Subscript)
+        and _ast_node_name(annotation_node.value) == "Annotated"
+        and isinstance(annotation_node.slice, ast.Tuple)
+    ):
+        for meta in annotation_node.slice.elts[1:]:
+            if isinstance(meta, ast.Call) and _ast_node_name(meta.func) in NON_BODY_PARAM_CALLS:
+                return True
+    return False
+
+
+def _iter_ast_params(
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> list[tuple[ast.arg, ast.AST | None]]:
+    """Pair function positional and keyword-only arguments with their default AST nodes."""
+    pos_args = list(fn_node.args.posonlyargs) + list(fn_node.args.args)
+    defaults = list(fn_node.args.defaults)
+    padded_defaults: list[ast.AST | None] = [None] * (len(pos_args) - len(defaults)) + defaults
+    params = list(zip(pos_args, padded_defaults))
+    params.extend(zip(fn_node.args.kwonlyargs, fn_node.args.kw_defaults))
+    return params
+
+
+def _ast_collect_function_guards(
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    func_map: dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
+    decorator_call: ast.Call | None = None,
+) -> list[str]:
+    """Collect guards recursively from decorator dependencies and parameter Depends calls."""
+    guards: list[str] = []
+    seen: set[str] = set()
+    visiting: set[str] = set()
+
+    def _add_guard(guard_name: str) -> None:
+        if guard_name not in seen:
+            seen.add(guard_name)
+            guards.append(guard_name)
+        base_name = guard_name.split("(", 1)[0]
+        dep_fn = func_map.get(guard_name) or func_map.get(base_name)
+        if dep_fn is not None and base_name not in visiting:
+            visiting.add(base_name)
+            _collect_from_fn(dep_fn)
+            visiting.remove(base_name)
+
+    def _collect_from_fn(node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        for arg, default_node in _iter_ast_params(node):
+            for dep_name in _ast_extract_param_depends_calls(default_node, arg.annotation):
+                _add_guard(dep_name)
+
+    if decorator_call is not None:
+        for kw in decorator_call.keywords:
+            if kw.arg == "dependencies" and isinstance(kw.value, (ast.List, ast.Tuple)):
+                for elt in kw.value.elts:
+                    if dep_name := _ast_extract_depends_call(elt):
+                        _add_guard(dep_name)
+
+    _collect_from_fn(fn_node)
+    return guards
+
+
+def _ast_extract_class_info(cls_node: ast.ClassDef) -> dict[str, Any]:
+    """Extract fields, bases, ORM/Pydantic flags, and ownership metadata from a ClassDef."""
+    base_names = [
+        bname for base in cls_node.bases if (bname := _ast_node_name(base)) is not None
+    ]
+    is_dataclass = any(_ast_node_name(dec) == "dataclass" or (
+        isinstance(dec, ast.Call) and _ast_node_name(dec.func) == "dataclass"
+    ) for dec in cls_node.decorator_list)
+    is_abstract = False
+    has_orm_markers = False
+    fields: list[str] = []
+
+    for stmt in cls_node.body:
+        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            field_name = stmt.target.id
+            if field_name.startswith("_"):
+                continue
+            ann_base = _ast_node_name(
+                stmt.annotation.value if isinstance(stmt.annotation, ast.Subscript) else stmt.annotation
+            )
+            if ann_base == "ClassVar":
+                continue
+            if field_name not in fields:
+                fields.append(field_name)
+            if isinstance(stmt.value, ast.Call) and _ast_node_name(stmt.value.func) in (
+                "mapped_column",
+                "Column",
+            ):
+                has_orm_markers = True
+        elif isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if not isinstance(target, ast.Name):
+                    continue
+                if target.id == "__abstract__" and isinstance(stmt.value, ast.Constant) and stmt.value.value is True:
+                    is_abstract = True
+                if target.id == "__tablename__":
+                    has_orm_markers = True
+                if target.id.startswith("_") or target.id == "model_config":
+                    continue
+                if isinstance(stmt.value, ast.Call):
+                    call_name = _ast_node_name(stmt.value.func)
+                    if call_name == "ConfigDict":
+                        continue
+                    if call_name in ("Column", "mapped_column"):
+                        has_orm_markers = True
+                if target.id not in fields:
+                    fields.append(target.id)
+
+    sqlmodel_table = "SQLModel" in base_names and any(
+        kw.arg == "table" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+        for kw in cls_node.keywords
+    )
+    is_pydantic = any(b in PYDANTIC_BASE_NAMES for b in base_names)
+    is_orm = (
+        has_orm_markers
+        or sqlmodel_table
+        or any(b in (ORM_BASE_NAMES - {"SQLModel"}) for b in base_names)
+    )
+    ownership_field = next(
+        (candidate for candidate in OWNERSHIP_FIELD_CANDIDATES if candidate in fields),
+        None,
+    )
+    return {
+        "name": cls_node.name,
+        "bases": base_names,
+        "fields": fields,
+        "ownership_field": ownership_field,
+        "is_pydantic": is_pydantic,
+        "is_orm": is_orm,
+        "is_dataclass": is_dataclass,
+        "is_abstract": is_abstract,
+    }
+
+
+def _ast_collect_class_infos(
+    parsed_files: list[tuple[str, ast.Module]],
+) -> dict[str, dict[str, Any]]:
+    """Collect and resolve inheritance metadata for classes across parsed files."""
+    class_infos: dict[str, dict[str, Any]] = {}
+    for _, tree in parsed_files:
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef) and node.name not in class_infos:
+                class_infos[node.name] = _ast_extract_class_info(node)
+
+    changed = True
+    while changed:
+        changed = False
+        for info in class_infos.values():
+            inherited_fields: list[str] = []
+            for base_name in info["bases"]:
+                parent = class_infos.get(base_name)
+                if parent is None:
+                    continue
+                if parent["is_pydantic"] and not info["is_pydantic"]:
+                    info["is_pydantic"] = True
+                    changed = True
+                if parent["is_orm"] and not info["is_orm"]:
+                    info["is_orm"] = True
+                    changed = True
+                for f in parent["fields"]:
+                    if f not in info["fields"] and f not in inherited_fields:
+                        inherited_fields.append(f)
+            if inherited_fields:
+                info["fields"] = inherited_fields + info["fields"]
+                info["ownership_field"] = next(
+                    (c for c in OWNERSHIP_FIELD_CANDIDATES if c in info["fields"]),
+                    None,
+                )
+                changed = True
+
+    return class_infos
+
+
+def _ast_extract_explicit_models(
+    parsed_files: list[tuple[str, ast.Module]],
+    class_infos: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]] | None:
+    """Return explicit MODELS = [...] metadata when declared in parsed files."""
+    for _, tree in parsed_files:
+        for node in tree.body:
+            target_name: str | None = None
+            value_node: ast.AST | None = None
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                target_name = node.targets[0].id
+                value_node = node.value
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                target_name = node.target.id
+                value_node = node.value
+
+            if target_name == "MODELS" and isinstance(value_node, (ast.List, ast.Tuple)):
+                resolved: list[dict[str, Any]] = []
+                for elt in value_node.elts:
+                    if isinstance(elt, ast.Name) and elt.id in class_infos:
+                        info = class_infos[elt.id]
+                        resolved.append(
+                            {
+                                "name": info["name"],
+                                "fields": list(info["fields"]),
+                                "ownership_field": info["ownership_field"],
+                            }
+                        )
+                if resolved and len(resolved) == len(value_node.elts):
+                    return resolved
+    return None
+
+
+def _iter_ast_defs_in_order(node: ast.AST) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
+    """Collect FunctionDef/AsyncFunctionDef nodes in source order without descending into classes."""
+    found: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            found.append(child)
+            found.extend(_iter_ast_defs_in_order(child))
+        elif not isinstance(child, ast.ClassDef):
+            found.extend(_iter_ast_defs_in_order(child))
+    return found
+
+
+def _ast_route_decorator_info(
+    dec: ast.AST,
+) -> tuple[str, list[str], ast.Call] | None:
+    """Extract (route_path, ordered_methods, call_node) from a route decorator AST node."""
+    if not isinstance(dec, ast.Call) or not isinstance(dec.func, ast.Attribute):
+        return None
+    attr = dec.func.attr
+    if attr not in ROUTE_DECORATOR_METHODS and attr != "api_route":
+        return None
+
+    path_node: ast.AST | None = dec.args[0] if dec.args else None
+    if path_node is None:
+        path_node = next((kw.value for kw in dec.keywords if kw.arg == "path"), None)
+    if not (isinstance(path_node, ast.Constant) and isinstance(path_node.value, str)):
+        return None
+
+    if attr in ROUTE_DECORATOR_METHODS:
+        raw_methods = {ROUTE_DECORATOR_METHODS[attr]}
+    else:
+        methods_kw = next((kw.value for kw in dec.keywords if kw.arg == "methods"), None)
+        if isinstance(methods_kw, (ast.List, ast.Tuple)):
+            raw_methods = {
+                elt.value.upper()
+                for elt in methods_kw.elts
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+            }
+        else:
+            raw_methods = {"GET"}
+
+    filtered = [m for m in raw_methods if m not in IGNORED_HTTP_METHODS]
+    if not filtered:
+        filtered = list(raw_methods)
+    ordered_methods = sorted(filtered, key=lambda m: (HTTP_METHOD_ORDER.get(m, 99), m))
+    return path_node.value, ordered_methods, dec
+
+
+def _ast_extract_from_candidate(
+    candidate: str, repo_abs: str, output_file: str
+) -> dict[str, Any] | None:
+    """Extract app metadata, models, and routes statically from a FastAPI file via AST."""
+    parsed_files = _parse_repo_files(candidate, repo_abs)
+    if not parsed_files:
+        return None
+
+    func_map: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    for _, tree in parsed_files:
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name not in func_map:
+                func_map[node.name] = node
+
+    class_infos = _ast_collect_class_infos(parsed_files)
+    pydantic_names = {name for name, info in class_infos.items() if info["is_pydantic"]}
+
+    raw_routes: list[dict[str, Any]] = []
+    request_model_names: set[str] = set()
+
+    def _scan_file_routes(file_path: str, tree: ast.Module) -> None:
+        rel_file = os.path.relpath(file_path, repo_abs).replace("\\", "/")
+        for fn_node in _iter_ast_defs_in_order(tree):
+            if not fn_node.decorator_list:
+                continue
+            decorator_lineno = fn_node.decorator_list[0].lineno
+            for dec in fn_node.decorator_list:
+                dec_info = _ast_route_decorator_info(dec)
+                if dec_info is None:
+                    continue
+                route_path, methods, dec_call = dec_info
+                path_params = PATH_PARAM_PATTERN.findall(route_path)
+                path_param_set = set(path_params)
+
+                request_model: str | None = None
+                for arg, default_node in _iter_ast_params(fn_node):
+                    if arg.arg in path_param_set:
+                        continue
+                    if _ast_is_non_body_param(default_node, arg.annotation):
+                        continue
+                    type_name = _ast_unwrap_type_name(arg.annotation)
+                    if type_name and type_name in pydantic_names:
+                        request_model = type_name
+                        request_model_names.add(type_name)
+                        break
+
+                guards = _ast_collect_function_guards(fn_node, func_map, decorator_call=dec_call)
+                raw_routes.append(
+                    {
+                        "route": route_path,
+                        "methods": methods,
+                        "path_params": path_params,
+                        "request_model": request_model,
+                        "guards": guards,
+                        "source": f"{rel_file}:{decorator_lineno}",
+                    }
+                )
+
+    candidate_path, candidate_tree = parsed_files[0]
+    _scan_file_routes(candidate_path, candidate_tree)
+    if not raw_routes:
+        for extra_path, extra_tree in parsed_files[1:]:
+            _scan_file_routes(extra_path, extra_tree)
+
+    explicit_models = _ast_extract_explicit_models(parsed_files, class_infos)
+    if explicit_models is not None:
+        models_data = explicit_models
+    else:
+        candidates_info: list[dict[str, Any]] = []
+        for name, info in class_infos.items():
+            if name in ORM_BASE_NAMES or name == "BaseModel" or info["is_abstract"]:
+                continue
+            if not (info["is_pydantic"] or info["is_orm"] or info["is_dataclass"]):
+                continue
+            if name in request_model_names:
+                continue
+            if (
+                info["is_pydantic"]
+                and not info["is_orm"]
+                and info["ownership_field"] is None
+                and name.endswith(REQUEST_DTO_SUFFIXES)
+            ):
+                continue
+            candidates_info.append(info)
+
+        if any(info["is_orm"] for info in candidates_info):
+            candidates_info = [info for info in candidates_info if info["is_orm"]]
+
+        models_data = [
+            {
+                "name": info["name"],
+                "fields": list(info["fields"]),
+                "ownership_field": info["ownership_field"],
+            }
+            for info in candidates_info
+        ]
+
+    routes_data: list[dict[str, Any]] = []
+    for raw in raw_routes:
+        matched_model = _match_route_object(raw["route"], models_data)
+        guards = raw["guards"]
+        for method in raw["methods"]:
+            routes_data.append(
+                {
+                    "route": raw["route"],
+                    "method": method,
+                    "object": matched_model["name"] if matched_model else None,
+                    "path_params": list(raw["path_params"]),
+                    "request_model": raw["request_model"],
+                    "requires_auth": bool(guards),
+                    "guards": list(guards),
+                    "ownership_field": (
+                        matched_model["ownership_field"] if matched_model else None
+                    ),
+                    "source": raw["source"],
+                }
+            )
+
+    entry = os.path.relpath(candidate, repo_abs).replace("\\", "/")
+    print("Launching the static route extractor")
+    facts: dict[str, Any] = {
+        "app": {"framework": "fastapi", "entry": entry},
+        "models": models_data,
+        "routes": routes_data,
+    }
+    return _write_facts(facts, output_file)
+
+
+def extract_from_repo(
+    repo_path: str, output_file: str = "output/facts.json"
+) -> dict[str, Any]:
+    """Discover a FastAPI app in repo_path statically via AST or fall back to the mock target."""
+    repo_abs = os.path.abspath(repo_path)
+    candidates: list[str] = []
+
+    if os.path.isdir(repo_abs):
+        for root, dirs, files in os.walk(repo_abs):
+            dirs[:] = sorted(d for d in dirs if d not in IGNORED_REPO_DIRS)
+            for filename in sorted(files):
+                if not filename.endswith(".py"):
+                    continue
+                full_path = os.path.join(root, filename)
+                if _file_declares_fastapi_app(full_path):
+                    candidates.append(full_path)
+
+    candidates.sort(
+        key=lambda p: (
+            0 if os.path.basename(p) in ("main.py", "app.py") else 1,
+            p,
+        )
+    )
+
+    for candidate in candidates:
+        facts = _ast_extract_from_candidate(candidate, repo_abs, output_file)
+        if facts is not None:
+            return facts
+
+    print("Warning: no FastAPI target found in repository, falling back to built-in mock target")
+    mock_app, mock_models, mock_entry = build_mock_target()
+    return extract_routes_to_facts(
+        mock_app,
+        output_file=output_file,
+        models=mock_models,
+        entry=mock_entry,
+    )
+
+
+if __name__ == "__main__":
+    extract_from_repo(".")
