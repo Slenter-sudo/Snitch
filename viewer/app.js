@@ -221,6 +221,7 @@ async function loadInitial() {
       render(await fetchJson(src), src);
       showBanner("");
     } catch (err) {
+      document.getElementById("source").textContent = "No data loaded";
       showBanner(`Could not load ${src}: ${err.message}`, true);
     }
     return;
@@ -250,7 +251,10 @@ function loadFile(file) {
 }
 
 function wireInputs() {
-  document.getElementById("file").addEventListener("change", (e) => loadFile(e.target.files[0]));
+  document.getElementById("file").addEventListener("change", (e) => {
+    loadFile(e.target.files[0]);
+    e.target.value = ""; // so picking the same file again (after a rescan) still fires "change"
+  });
   document.addEventListener("dragover", (e) => { e.preventDefault(); document.body.classList.add("dragging"); });
   document.addEventListener("dragleave", (e) => { if (!e.relatedTarget) document.body.classList.remove("dragging"); });
   document.addEventListener("drop", (e) => {
