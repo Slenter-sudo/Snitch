@@ -426,6 +426,12 @@ def _file_declares_fastapi_app(file_path: str) -> bool:
 
 def _collect_repo_models(module: Any, repo_abs: str) -> list[type]:
     """Collect ORM or domain model classes discovered in an imported target module."""
+    explicit_models = getattr(module, "MODELS", None)
+    if isinstance(explicit_models, (list, tuple)) and all(
+        isinstance(m, type) for m in explicit_models
+    ):
+        return list(explicit_models)
+
     request_model_names: set[str] = set()
     app_obj: FastAPI | None = None
     for obj in vars(module).values():
@@ -533,7 +539,20 @@ def extract_from_repo(
                 sys.path.insert(0, path_entry)
                 added_paths.append(path_entry)
 
-        before_modules = set(sys.modules.keys())
+        top_pkg = module_name.split(".", 1)[0]
+        saved_modules = dict(sys.modules)
+        saved_attrs = {
+            key: dict(mod.__dict__)
+            for key, mod in saved_modules.items()
+            if mod is not None
+            and hasattr(mod, "__dict__")
+            and (key == top_pkg or key.startswith(f"{top_pkg}."))
+        }
+        for key in list(sys.modules.keys()):
+            if key == top_pkg or key.startswith(f"{top_pkg}."):
+                sys.modules.pop(key, None)
+
+        importlib.invalidate_caches()
         try:
             spec = importlib.util.spec_from_file_location(module_name, candidate)
             if spec is None or spec.loader is None:
@@ -558,13 +577,25 @@ def extract_from_repo(
             print(f"Warning: failed to load target from {candidate}: {exc}")
             continue
         finally:
-            for mod_key in set(sys.modules.keys()) - before_modules:
+            for mod_key in list(sys.modules.keys()):
+                if mod_key not in saved_modules:
+                    mod_obj = sys.modules.get(mod_key)
+                    mod_file = _safe_getsourcefile(mod_obj) if mod_obj is not None else None
+                    if (
+                        mod_key == module_name
+                        or mod_key == top_pkg
+                        or mod_key.startswith(f"{top_pkg}.")
+                        or (mod_file and os.path.abspath(mod_file).startswith(repo_abs))
+                    ):
+                        sys.modules.pop(mod_key, None)
+            for mod_key, old_mod in saved_modules.items():
+                if sys.modules.get(mod_key) is not old_mod:
+                    sys.modules[mod_key] = old_mod
+            for mod_key, old_dict in saved_attrs.items():
                 mod_obj = sys.modules.get(mod_key)
-                mod_file = _safe_getsourcefile(mod_obj) if mod_obj is not None else None
-                if mod_key == module_name or (
-                    mod_file and os.path.abspath(mod_file).startswith(repo_abs)
-                ):
-                    sys.modules.pop(mod_key, None)
+                if mod_obj is not None and hasattr(mod_obj, "__dict__"):
+                    mod_obj.__dict__.clear()
+                    mod_obj.__dict__.update(old_dict)
             for path_entry in added_paths:
                 if path_entry in sys.path:
                     sys.path.remove(path_entry)

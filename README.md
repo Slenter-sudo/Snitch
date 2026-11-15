@@ -36,5 +36,6 @@ pytest
 ## Contracts & Output
 
 - Data contracts: see [contracts/README.md](contracts/README.md) for the JSON file formats (`facts.json`, `intended_matrix.json`, `results.json`).
+- Demo target app (deliberately vulnerable, localhost only): see [target_app/README.md](target_app/README.md).
 - Real scan outputs are written to `output/` (ignored by Git).
 - Frozen demo output: [demo/results.frozen.json](demo/results.frozen.json).

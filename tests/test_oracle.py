@@ -379,6 +379,11 @@ def list_users(admin: User = Depends(require_admin)):
     assert "require_admin" in admin_route["guards"]
     assert "get_current_user" in admin_route["guards"]
 
+    from target_app.main import MODELS, app as real_app
+
+    assert len(MODELS) == 2
+    assert real_app.title == "Snitch demo target (intentionally vulnerable)"
+
 
 def test_extractor_loads_package_target_app_with_relative_imports() -> None:
     models_code = '''from pydantic import BaseModel
@@ -439,6 +444,11 @@ def update_role(user_id: int, body: RoleBody, user: User = Depends(get_current_u
     routes_by_key = {(r["method"], r["route"]): r for r in facts["routes"]}
     assert routes_by_key[("GET", "/invoices/{id}")]["request_model"] is None
     assert routes_by_key[("PUT", "/users/{user_id}/role")]["object"] == "User"
+
+    from target_app.main import MODELS, app as real_app
+
+    assert len(MODELS) == 2
+    assert real_app.title == "Snitch demo target (intentionally vulnerable)"
 
 
 if __name__ == "__main__":
