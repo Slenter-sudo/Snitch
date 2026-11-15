@@ -15,7 +15,8 @@ Correctly protected (so the matrix also has safe cells):
 
 Switches (environment variables, read on every request / reset, so tests can flip them):
     FIXED=1      closes both planted holes (for the "scan, fix, rescan" demo).
-    SEED_DEMO=1  adds the story users Anna and Bob, and Anna's invoice (for the pitch demo).
+    SEED_DEMO=1  adds the story users Anna and Bob, Anna's invoice 1 and Bob's invoice 2
+                 (for the pitch demo: Bob changes /invoices/2 to /invoices/1).
                  Off by default, so Snitch starts from a clean app with only the admin.
 
 Data lives in memory and is lost when the app stops.
@@ -32,17 +33,18 @@ app = FastAPI(title="Snitch demo target (intentionally vulnerable)")
 
 
 # --- data models (what the static extractor reads) ----------------------------
-class User(BaseModel):
-    id: int
-    email: str
-    role: str
-
-
+# Invoice comes first so the extractor's auto-discovery keeps the same order as MODELS.
 class Invoice(BaseModel):
     id: int
     owner_id: int
     amount: float
     note: str
+
+
+class User(BaseModel):
+    id: int
+    email: str
+    role: str
 
 
 # Hand this list to the extractor: extract_routes_to_facts(app, models=MODELS).
@@ -105,8 +107,9 @@ def reset_state() -> None:
     _create_user(ADMIN_EMAIL, ADMIN_PASSWORD, role="admin")
     if _flag("SEED_DEMO"):
         anna = _create_user(ANNA_EMAIL, DEMO_PASSWORD)
-        _create_user(BOB_EMAIL, DEMO_PASSWORD)
-        _create_invoice(anna.id, 4200.0, "Consulting for Q3, EUR 4200 (confidential)")
+        bob = _create_user(BOB_EMAIL, DEMO_PASSWORD)
+        _create_invoice(anna.id, 4200.0, "Consulting for Q3, EUR 4200 (confidential)")  # invoice 1
+        _create_invoice(bob.id, 150.0, "Website hosting, EUR 150")  # invoice 2
 
 
 reset_state()
@@ -159,7 +162,7 @@ def signup(body: SignupBody) -> User:
 
 
 @app.post("/login")
-def login(body: LoginBody):
+def login(body: LoginBody) -> dict[str, str]:
     for user in USERS.values():
         if user.email == body.email and PASSWORD_HASHES[user.id] == _hash(body.password):
             token = secrets.token_hex(16)
@@ -180,12 +183,12 @@ def read_invoice(id: int, user: User = Depends(get_current_user)) -> Invoice:
         raise HTTPException(status_code=404, detail="Invoice not found")
     # BOLA (planted on purpose): without FIXED there is no owner check.
     if is_fixed() and user.role != "admin" and invoice.owner_id != user.id:
-        raise HTTPException(status_code=404, detail="Invoice not found")
+        raise HTTPException(status_code=403, detail="Not allowed")
     return invoice
 
 
 @app.delete("/invoices/{id}")
-def delete_invoice(id: int, user: User = Depends(get_current_user)):
+def delete_invoice(id: int, user: User = Depends(get_current_user)) -> dict[str, int]:
     invoice = INVOICES.get(id)
     if invoice is None:
         raise HTTPException(status_code=404, detail="Invoice not found")

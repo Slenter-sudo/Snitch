@@ -9,6 +9,7 @@ from target_app.main import (
     ANNA_EMAIL,
     BOB_EMAIL,
     DEMO_PASSWORD,
+    MODELS,
     app,
     reset_state,
 )
@@ -128,7 +129,7 @@ def test_fixed_closes_both_holes(client, monkeypatch):
     ).json()
 
     stolen = client.get(f"/invoices/{invoice['id']}", headers=headers_b)
-    assert stolen.status_code == 404
+    assert stolen.status_code == 403
     assert "MARKER-secret" not in stolen.text
     assert client.get(f"/invoices/{invoice['id']}", headers=headers_a).status_code == 200
     assert client.get(f"/invoices/{invoice['id']}", headers=admin_headers(client)).status_code == 200
@@ -160,8 +161,12 @@ def test_seed_demo_adds_anna_and_bob(monkeypatch):
         bob = login(BOB_EMAIL)
         own = client.get("/invoices/1", headers=anna).json()
         assert own["amount"] == 4200
+        bobs = client.get("/invoices/2", headers=bob).json()
+        assert bobs["amount"] == 150
         # The story: Bob changes /invoices/2 to /invoices/1 and sees Anna's invoice.
-        assert client.get("/invoices/1", headers=bob).status_code == 200
+        stolen = client.get("/invoices/1", headers=bob)
+        assert stolen.status_code == 200
+        assert stolen.json()["amount"] == 4200
     finally:
         monkeypatch.delenv("SEED_DEMO")
         reset_state()
@@ -169,11 +174,10 @@ def test_seed_demo_adds_anna_and_bob(monkeypatch):
 
 def test_extractor_sees_models_and_guards():
     """The partner's static extractor finds both models and the admin guard."""
-    from extractor.parser import extract_routes_to_facts
-    from target_app.main import MODELS
-
     import os
     import tempfile
+
+    from extractor.parser import extract_routes_to_facts
 
     with tempfile.TemporaryDirectory() as tmp:
         facts = extract_routes_to_facts(app, os.path.join(tmp, "facts.json"), models=MODELS)
@@ -184,5 +188,6 @@ def test_extractor_sees_models_and_guards():
     assert models["User"]["ownership_field"] is None
     routes = {(r["method"], r["route"]): r for r in facts["routes"]}
     assert routes[("GET", "/invoices/{id}")]["object"] == "Invoice"
-    assert routes[("GET", "/admin/users")]["guards"] == ["require_admin"]
+    # Newer extractor versions also list nested guards (get_current_user), so only require this one.
+    assert "require_admin" in routes[("GET", "/admin/users")]["guards"]
     assert routes[("POST", "/signup")]["requires_auth"] is False

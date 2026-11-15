@@ -31,7 +31,7 @@ Every route except `/signup` and `/login` answers 401 without a token.
 | Variable | Effect |
 |---|---|
 | `FIXED=1` | closes both holes, for the "scan, fix, rescan" demo |
-| `SEED_DEMO=1` | adds Anna and Bob (password `demo-pass`) and Anna's invoice 1 (EUR 4200), for the pitch story |
+| `SEED_DEMO=1` | adds Anna and Bob (password `demo-pass`), Anna's invoice 1 (EUR 4200) and Bob's invoice 2 (EUR 150), for the pitch story |
 
 Both are off by default, so Snitch starts from a clean app that has only the admin.
 
