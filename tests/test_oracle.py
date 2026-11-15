@@ -2,20 +2,18 @@ import json
 import os
 import sys
 import tempfile
-from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import httpx
-from fastapi import Depends, FastAPI, HTTPException
-from pydantic import BaseModel, ValidationError
+from fastapi import Depends, FastAPI
+from fastapi.testclient import TestClient
+from pydantic import BaseModel
 
 from engine.core import evaluate_cell, is_write_method, run_hardcoded_engine, send
 from extractor.parser import extract_from_repo, extract_routes_to_facts
 from oracle.verdict import get_verdict, verdict
 from provisioner.core import ProvisionError, provision
-from target_app import main as target_app_main
-from target_app.main import ADMIN_EMAIL, ADMIN_PASSWORD, reset_state
+from target_app.main import ADMIN_EMAIL, ADMIN_PASSWORD, app, reset_state
 
 SECRET_MARKER = "SECRET_MARKER"
 
@@ -526,69 +524,9 @@ def list_users(admin: User = Depends(require_admin)):
     ]
 
 
-def _to_jsonable(value: Any) -> Any:
-    if hasattr(value, "model_dump"):
-        return value.model_dump()
-    if isinstance(value, list):
-        return [_to_jsonable(item) for item in value]
-    if isinstance(value, dict):
-        return {k: _to_jsonable(v) for k, v in value.items()}
-    return value
-
-
-def _make_test_client(base_url: str = "http://127.0.0.1:8000") -> httpx.Client:
-    """In-process MockTransport client backed by target_app.main for unit tests."""
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        method = request.method.upper()
-        path = request.url.path
-        auth_header = request.headers.get("authorization")
-        payload = json.loads(request.content.decode("utf-8")) if request.content else {}
-
-        try:
-            if method == "POST" and path == "/signup":
-                body = target_app_main.SignupBody.model_validate(payload)
-                return httpx.Response(200, json=_to_jsonable(target_app_main.signup(body)))
-            if method == "POST" and path == "/login":
-                body = target_app_main.LoginBody.model_validate(payload)
-                return httpx.Response(200, json=_to_jsonable(target_app_main.login(body)))
-            if method == "POST" and path == "/invoices":
-                user = target_app_main.get_current_user(auth_header)
-                body = target_app_main.InvoiceBody.model_validate(payload)
-                return httpx.Response(
-                    200, json=_to_jsonable(target_app_main.create_invoice(body, user))
-                )
-            if path.startswith("/invoices/") and method in ("GET", "DELETE"):
-                user = target_app_main.get_current_user(auth_header)
-                invoice_id = int(path.removeprefix("/invoices/"))
-                if method == "GET":
-                    result = target_app_main.read_invoice(invoice_id, user)
-                else:
-                    result = target_app_main.delete_invoice(invoice_id, user)
-                return httpx.Response(200, json=_to_jsonable(result))
-            if method == "PUT" and path.startswith("/users/") and path.endswith("/role"):
-                user = target_app_main.get_current_user(auth_header)
-                user_id = int(path.removeprefix("/users/").removesuffix("/role"))
-                body = target_app_main.RoleBody.model_validate(payload)
-                return httpx.Response(
-                    200, json=_to_jsonable(target_app_main.update_role(user_id, body, user))
-                )
-            if method == "GET" and path == "/admin/users":
-                current = target_app_main.get_current_user(auth_header)
-                admin = target_app_main.require_admin(current)
-                return httpx.Response(200, json=_to_jsonable(target_app_main.list_users(admin)))
-            return httpx.Response(404, json={"detail": "Not Found"})
-        except HTTPException as exc:
-            return httpx.Response(exc.status_code, json={"detail": exc.detail})
-        except (ValidationError, ValueError, TypeError) as exc:
-            return httpx.Response(422, json={"detail": str(exc)})
-
-    return httpx.Client(base_url=base_url, transport=httpx.MockTransport(handler))
-
-
 def test_execution_helper_send_reads_invoice_as_other_user() -> None:
     reset_state()
-    with _make_test_client() as client:
+    with TestClient(app) as client:
         session = provision(client)
         invoice = session.objects["Invoice"]
         resp = send(
@@ -606,7 +544,7 @@ def test_run_hardcoded_engine_end_to_end_records_one_proven_breach() -> None:
     reset_state()
     with tempfile.TemporaryDirectory() as tmp_dir:
         results_file = os.path.join(tmp_dir, "results.json")
-        with _make_test_client() as client:
+        with TestClient(app) as client:
             results = run_hardcoded_engine(
                 output_file=results_file,
                 base_url="http://127.0.0.1:8000",
@@ -637,7 +575,7 @@ def test_run_hardcoded_engine_with_fixed_target_records_zero_breaches() -> None:
     try:
         with tempfile.TemporaryDirectory() as tmp_dir:
             results_file = os.path.join(tmp_dir, "results.json")
-            with _make_test_client() as client:
+            with TestClient(app) as client:
                 results = run_hardcoded_engine(
                     output_file=results_file,
                     base_url="http://127.0.0.1:8000",
@@ -658,7 +596,7 @@ def test_run_hardcoded_engine_with_fixed_target_records_zero_breaches() -> None:
 
 def test_execution_helper_send_supports_account_object_template_and_anon() -> None:
     reset_state()
-    with _make_test_client() as client:
+    with TestClient(app) as client:
         session = provision(client)
         invoice = session.objects["Invoice"]
 
@@ -711,7 +649,7 @@ def test_run_hardcoded_engine_with_admin_credentials() -> None:
     reset_state()
     with tempfile.TemporaryDirectory() as tmp_dir:
         results_file = os.path.join(tmp_dir, "results.json")
-        with _make_test_client() as client:
+        with TestClient(app) as client:
             results = run_hardcoded_engine(
                 output_file=results_file,
                 base_url="http://127.0.0.1:8000",
@@ -737,7 +675,8 @@ def test_run_hardcoded_engine_unreachable_url_raises_error() -> None:
             )
         except ProvisionError as exc:
             raised = True
-            assert "Target not reachable at" in str(exc)
+            assert "Target not reachable at http://127.0.0.1:59999" in str(exc)
+            assert "--port 59999" in str(exc)
         assert raised is True
 
 

@@ -208,9 +208,10 @@ def _open_target_session(
             network_client.close()
             raise
 
+    port = urlsplit(normalized_url).port or 8000
     raise ProvisionError(
         f"Target not reachable at {normalized_url}, start it with: "
-        "uvicorn target_app.main:app --host 127.0.0.1 --port 8000"
+        f"uvicorn target_app.main:app --host 127.0.0.1 --port {port}"
     )
 
 
