@@ -7,19 +7,24 @@ so no account is made by hand and nothing touches the app's database directly.
         session = provision(client)
         session.tokens            # {"owner": "...", "other": "..."} (+ "admin" if given)
         session.headers("other")  # {"Authorization": "Bearer ..."}
-        session.objects["Invoice"].secret   # "MARKER-1a2b3c4d", only the owner should see it
+        session.objects["Invoice"].secret   # "MARKER-1a2b3c", only the owner should see it
+        session.seeds             # one planted invoice per user (owner AND other)
+        write_seed_json(session, "output/seed.json")  # [{invoice_id, owner, secret}, ...]
 
 Write cells (PUT/PATCH/DELETE/POST) change state: a BFLA test can make "other" an admin,
 and a DELETE removes the planted invoice. So each write cell gets its own throw-away
 attacker and its own fresh object (fresh_user, plant_invoice), and write cells run last
 (write_cells_last). Read cells keep using the shared owner/other users.
 
-Tokens and passwords live only in memory. Never write them to facts/results files.
+Tokens and passwords live only in memory. Never write them to facts/results/seed files.
 """
 
 from __future__ import annotations
 
+import json
+import os
 import secrets
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
@@ -59,7 +64,8 @@ class PlantedObject:
 class Session:
     run_id: str
     accounts: dict[str, Account] = field(default_factory=dict)
-    objects: dict[str, PlantedObject] = field(default_factory=dict)
+    objects: dict[str, PlantedObject] = field(default_factory=dict)  # the owner's object, per type
+    seeds: list[PlantedObject] = field(default_factory=list)  # one planted object per user
 
     @property
     def tokens(self) -> dict[str, str]:
@@ -88,8 +94,8 @@ def new_run_id() -> str:
 
 
 def new_marker() -> str:
-    """A unique secret we plant and later search for in responses."""
-    return f"MARKER-{secrets.token_hex(4)}"
+    """A unique secret we plant and later search for in responses: MARKER- + 6 hex chars."""
+    return f"MARKER-{uuid.uuid4().hex[:6]}"
 
 
 def _fail(what: str, response: httpx.Response) -> ProvisionError:
@@ -169,7 +175,8 @@ def provision(
     admin_password: str | None = None,
     run_id: str | None = None,
 ) -> Session:
-    """Create userA ("owner") and userB ("other"), optionally log in the admin, plant one invoice.
+    """Create userA ("owner") and userB ("other"), optionally log in the admin,
+    and plant one invoice per user, each with its own MARKER.
 
     Every run uses new e-mail addresses, so scanning the same app twice never hits
     "email already registered".
@@ -183,8 +190,36 @@ def provision(
     if admin_email and admin_password:
         session.accounts["admin"] = login(client, admin_email, admin_password, "admin")
 
-    session.objects["Invoice"] = plant_invoice(client, session.accounts["owner"])
+    for role in ("owner", "other"):
+        session.seeds.append(plant_invoice(client, session.accounts[role]))
+    if len({seed.secret for seed in session.seeds}) != len(session.seeds):
+        raise ProvisionError("two planted secrets are equal; run again")
+
+    # The matrix's "owner" object: what "other" must NOT be able to read or delete.
+    session.objects["Invoice"] = session.seeds[0]
     return session
+
+
+def seed_map(session: Session) -> list[dict[str, Any]]:
+    """[{invoice_id, owner, secret}, ...]: which user owns which planted object and secret.
+
+    No tokens or passwords here, so it is safe to save.
+    """
+    return [
+        {"invoice_id": seed.id, "owner": seed.owner_role, "secret": seed.secret}
+        for seed in session.seeds
+    ]
+
+
+def write_seed_json(session: Session, path: str = "output/seed.json") -> list[dict[str, Any]]:
+    """Save seed_map(session) as JSON (output/ is git-ignored)."""
+    data = seed_map(session)
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    return data
 
 
 def fresh_user(client: httpx.Client, session: Session, role: str = "other") -> Account:
