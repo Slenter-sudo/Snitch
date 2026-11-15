@@ -1,8 +1,11 @@
+import ast
 import dataclasses
 import functools
+import importlib.util
 import inspect
 import json
 import os
+import sys
 from collections.abc import Sequence
 from typing import Annotated, Any, Union, get_args, get_origin
 
@@ -13,6 +16,25 @@ from pydantic import BaseModel
 OWNERSHIP_FIELD_CANDIDATES = ("owner_id", "user_id", "tenant_id")
 HTTP_METHOD_ORDER = {"GET": 0, "POST": 1, "PUT": 2, "PATCH": 3, "DELETE": 4}
 IGNORED_HTTP_METHODS = {"HEAD", "OPTIONS"}
+IGNORED_REPO_DIRS = {
+    ".git",
+    "__pycache__",
+    "venv",
+    ".venv",
+    "env",
+    "tests",
+    "extractor",
+    "inference",
+    "provisioner",
+    "engine",
+    "oracle",
+    "reporter",
+    "viewer",
+    "contracts",
+    "demo",
+    "output",
+    "node_modules",
+}
 
 
 def _extract_model_fields(model_cls: type) -> list[str]:
@@ -111,26 +133,46 @@ def _extract_request_model(route: APIRoute) -> str | None:
 
 
 def _callable_name(func: Any) -> str:
-    """Return a stable, human-readable name for a dependency callable."""
+    """Return a readable name for a guard callable, including factory args like require_role('admin')."""
     while isinstance(func, functools.partial):
         func = func.func
+
+    qualname = getattr(func, "__qualname__", "") or ""
+    closure = getattr(func, "__closure__", None)
+    if ".<locals>." in qualname and closure:
+        scalar_args = [
+            repr(cell.cell_contents)
+            for cell in closure
+            if isinstance(cell.cell_contents, (str, int, float, bool))
+        ]
+        if scalar_args:
+            outer_prefix = qualname.rsplit(".<locals>.", 1)[0]
+            outer_name = outer_prefix.rsplit(".", 1)[-1]
+            return f"{outer_name}({', '.join(scalar_args)})"
+
     name = getattr(func, "__name__", None)
     if name:
         return name
     return type(func).__name__
 
 
+def _collect_guards_recursive(
+    dependant: Any, guards: list[str], seen: set[str]
+) -> None:
+    """Recursively collect unique guard names from a FastAPI Dependant tree."""
+    for dep in getattr(dependant, "dependencies", ()):
+        if dep.call is not None:
+            guard_name = _callable_name(dep.call)
+            if guard_name not in seen:
+                seen.add(guard_name)
+                guards.append(guard_name)
+        _collect_guards_recursive(dep, guards, seen)
+
+
 def _extract_guards(route: APIRoute) -> list[str]:
-    """Collect unique dependency guard names declared on the route."""
+    """Collect unique dependency guard names declared on the route and sub-dependencies."""
     guards: list[str] = []
-    seen: set[str] = set()
-    for dep in route.dependant.dependencies:
-        if dep.call is None:
-            continue
-        guard_name = _callable_name(dep.call)
-        if guard_name not in seen:
-            seen.add(guard_name)
-            guards.append(guard_name)
+    _collect_guards_recursive(route.dependant, guards, set())
     return guards
 
 
@@ -266,7 +308,9 @@ def extract_routes_to_facts(
     return facts
 
 
-if __name__ == "__main__":
+def build_mock_target() -> tuple[FastAPI, list[type], str]:
+    """Build an in-memory FastAPI target matching the contracts/facts.example.json layout."""
+
     class Invoice:
         id: int
         owner_id: int
@@ -322,4 +366,138 @@ if __name__ == "__main__":
     def update_role(user_id: int, body: RoleBody, user=Depends(get_current_user)):
         pass
 
-    extract_routes_to_facts(mock_app, models=[Invoice, User])
+    return mock_app, [Invoice, User], "target_app/main.py"
+
+
+def _file_declares_fastapi_app(file_path: str) -> bool:
+    """Return True if the Python file appears to instantiate FastAPI()."""
+    try:
+        with open(file_path, "r", encoding="utf-8") as f:
+            source = f.read()
+    except OSError:
+        return False
+
+    if "FastAPI" not in source:
+        return False
+
+    try:
+        tree = ast.parse(source, filename=file_path)
+    except SyntaxError:
+        return False
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            func = node.func
+            if (isinstance(func, ast.Name) and func.id == "FastAPI") or (
+                isinstance(func, ast.Attribute) and func.attr == "FastAPI"
+            ):
+                return True
+    return False
+
+
+def _collect_repo_models(module: Any, repo_abs: str) -> list[type]:
+    """Collect ORM or domain model classes discovered in an imported target module."""
+    request_model_names: set[str] = set()
+    app_obj: FastAPI | None = None
+    for obj in vars(module).values():
+        if isinstance(obj, FastAPI):
+            app_obj = obj
+            break
+
+    if app_obj is not None:
+        for route in app_obj.routes:
+            if isinstance(route, APIRoute):
+                req_name = _extract_request_model(route)
+                if req_name:
+                    request_model_names.add(req_name)
+
+    models: list[type] = []
+    seen_names: set[str] = set()
+    for obj in vars(module).values():
+        if not isinstance(obj, type) or obj is BaseModel or obj.__name__ in seen_names:
+            continue
+        is_orm = hasattr(obj, "__table__") or hasattr(obj, "__mapper__")
+        obj_file = inspect.getsourcefile(obj)
+        in_repo = bool(
+            obj_file and os.path.abspath(obj_file).startswith(repo_abs)
+        )
+        if not (is_orm or in_repo):
+            continue
+        if obj.__name__ in request_model_names:
+            continue
+        if issubclass(obj, BaseModel) and not is_orm:
+            fields = _extract_model_fields(obj)
+            if not any(f in fields for f in OWNERSHIP_FIELD_CANDIDATES) and obj.__name__.endswith(
+                ("Body", "Request", "Response", "Schema", "Create", "Update")
+            ):
+                continue
+        seen_names.add(obj.__name__)
+        models.append(obj)
+    return models
+
+
+def extract_from_repo(
+    repo_path: str, output_file: str = "output/facts.json"
+) -> dict[str, Any]:
+    """Discover a FastAPI app in repo_path or fall back to the built-in mock target."""
+    repo_abs = os.path.abspath(repo_path)
+    candidates: list[str] = []
+
+    if os.path.isdir(repo_abs):
+        for root, dirs, files in os.walk(repo_abs):
+            dirs[:] = sorted(d for d in dirs if d not in IGNORED_REPO_DIRS)
+            for filename in sorted(files):
+                if not filename.endswith(".py"):
+                    continue
+                full_path = os.path.join(root, filename)
+                if _file_declares_fastapi_app(full_path):
+                    candidates.append(full_path)
+
+    candidates.sort(
+        key=lambda p: (
+            0 if os.path.basename(p) in ("main.py", "app.py") else 1,
+            p,
+        )
+    )
+
+    for candidate in candidates:
+        added_path = False
+        if repo_abs not in sys.path:
+            sys.path.insert(0, repo_abs)
+            added_path = True
+        try:
+            spec = importlib.util.spec_from_file_location("_snitch_target_app", candidate)
+            if spec is None or spec.loader is None:
+                continue
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            app_obj = next(
+                (obj for obj in vars(module).values() if isinstance(obj, FastAPI)),
+                None,
+            )
+            if app_obj is not None:
+                entry = os.path.relpath(candidate, repo_abs).replace("\\", "/")
+                models = _collect_repo_models(module, repo_abs)
+                return extract_routes_to_facts(
+                    app_obj,
+                    output_file=output_file,
+                    models=models,
+                    entry=entry,
+                )
+        except Exception:
+            continue
+        finally:
+            if added_path and repo_abs in sys.path:
+                sys.path.remove(repo_abs)
+
+    mock_app, mock_models, mock_entry = build_mock_target()
+    return extract_routes_to_facts(
+        mock_app,
+        output_file=output_file,
+        models=mock_models,
+        entry=mock_entry,
+    )
+
+
+if __name__ == "__main__":
+    extract_from_repo(".")
