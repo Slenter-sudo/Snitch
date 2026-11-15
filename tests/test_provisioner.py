@@ -138,10 +138,10 @@ def test_seed_json_is_saved_without_tokens(client, tmp_path):
     path = tmp_path / "out" / "seed.json"
     write_seed_json(session, str(path))
 
-    data = json.loads(path.read_text())
+    data = json.loads(path.read_text(encoding="utf-8"))
     assert data == seed_map(session)
     assert all(set(item) == {"invoice_id", "owner", "secret"} for item in data)
-    text = path.read_text()
+    text = path.read_text(encoding="utf-8")
     for token in session.tokens.values():
         assert token not in text
     assert ADMIN_PASSWORD not in text

@@ -218,7 +218,7 @@ def write_seed_json(session: Session, path: str = "output/seed.json") -> list[di
     if folder:
         os.makedirs(folder, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
+        json.dump(data, f, indent=4)
     return data
 
 
