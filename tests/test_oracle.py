@@ -1,9 +1,14 @@
 import os
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from fastapi import Depends, FastAPI
+from pydantic import BaseModel
+
 from engine.core import evaluate_cell, is_write_method
+from extractor.parser import extract_from_repo, extract_routes_to_facts
 from oracle.verdict import get_verdict, verdict
 
 SECRET_MARKER = "SECRET_MARKER"
@@ -231,6 +236,209 @@ def test_deny_write_200_without_object_change_is_safe() -> None:
         )
         == "SAFE"
     )
+
+
+def test_extractor_ignores_depends_in_request_model() -> None:
+    class User(BaseModel):
+        id: int
+        email: str
+        role: str
+
+    class Invoice(BaseModel):
+        id: int
+        owner_id: int
+        note: str
+
+    class RoleBody(BaseModel):
+        role: str
+
+    def get_current_user() -> User:
+        return User(id=1, email="a@test.com", role="user")
+
+    app = FastAPI()
+
+    @app.get("/invoices/{id}")
+    def get_invoice(id: int, user: User = Depends(get_current_user)):
+        return {}
+
+    @app.put("/users/{user_id}/role")
+    def update_role(user_id: int, body: RoleBody, user: User = Depends(get_current_user)):
+        return {}
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        facts_file = os.path.join(tmp_dir, "facts.json")
+        facts = extract_routes_to_facts(app, output_file=facts_file, models=[Invoice, User])
+
+    routes_by_key = {(r["method"], r["route"]): r for r in facts["routes"]}
+    assert routes_by_key[("GET", "/invoices/{id}")]["request_model"] is None
+    assert routes_by_key[("PUT", "/users/{user_id}/role")]["request_model"] == "RoleBody"
+    assert routes_by_key[("PUT", "/users/{user_id}/role")]["object"] == "User"
+
+
+def test_extractor_loads_target_app_from_repo() -> None:
+    target_code = '''from fastapi import Depends, FastAPI
+from pydantic import BaseModel
+
+
+class User(BaseModel):
+    id: int
+    email: str
+    role: str
+
+
+class Invoice(BaseModel):
+    id: int
+    owner_id: int
+    note: str
+
+
+class SignupBody(BaseModel):
+    email: str
+    password: str
+
+
+class LoginBody(BaseModel):
+    email: str
+    password: str
+
+
+class InvoiceBody(BaseModel):
+    note: str
+
+
+class RoleBody(BaseModel):
+    role: str
+
+
+def get_current_user() -> User:
+    return User(id=1, email="a@test.com", role="user")
+
+
+def require_admin(user: User = Depends(get_current_user)) -> User:
+    return user
+
+
+app = FastAPI()
+
+
+@app.post("/signup")
+def signup(body: SignupBody):
+    return {}
+
+
+@app.post("/login")
+def login(body: LoginBody):
+    return {}
+
+
+@app.post("/invoices")
+def create_invoice(body: InvoiceBody, user: User = Depends(get_current_user)):
+    return {}
+
+
+@app.get("/invoices/{id}")
+def get_invoice(id: int, user: User = Depends(get_current_user)):
+    return {}
+
+
+@app.delete("/invoices/{id}")
+def delete_invoice(id: int, user: User = Depends(get_current_user)):
+    return {}
+
+
+@app.put("/users/{user_id}/role")
+def update_role(user_id: int, body: RoleBody, user: User = Depends(get_current_user)):
+    return {}
+
+
+@app.get("/admin/users")
+def list_users(admin: User = Depends(require_admin)):
+    return []
+'''
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        target_dir = os.path.join(tmp_dir, "target_app")
+        os.makedirs(target_dir, exist_ok=True)
+        with open(os.path.join(target_dir, "main.py"), "w", encoding="utf-8") as f:
+            f.write(target_code)
+
+        facts_file = os.path.join(tmp_dir, "output", "facts.json")
+        facts = extract_from_repo(tmp_dir, output_file=facts_file)
+
+    assert facts["app"]["entry"] == "target_app/main.py"
+    model_names = {m["name"] for m in facts["models"]}
+    assert {"User", "Invoice"}.issubset(model_names)
+    assert len(facts["routes"]) == 7
+
+    routes_by_key = {(r["method"], r["route"]): r for r in facts["routes"]}
+    assert routes_by_key[("GET", "/invoices/{id}")]["request_model"] is None
+    assert routes_by_key[("DELETE", "/invoices/{id}")]["request_model"] is None
+    assert routes_by_key[("PUT", "/users/{user_id}/role")]["object"] == "User"
+    assert routes_by_key[("PUT", "/users/{user_id}/role")]["request_model"] == "RoleBody"
+    admin_route = routes_by_key[("GET", "/admin/users")]
+    assert admin_route["request_model"] is None
+    assert "require_admin" in admin_route["guards"]
+    assert "get_current_user" in admin_route["guards"]
+
+
+def test_extractor_loads_package_target_app_with_relative_imports() -> None:
+    models_code = '''from pydantic import BaseModel
+
+
+class User(BaseModel):
+    id: int
+    email: str
+    role: str
+
+
+class Invoice(BaseModel):
+    id: int
+    owner_id: int
+    note: str
+'''
+    main_code = '''from fastapi import Depends, FastAPI
+from pydantic import BaseModel
+from .models import Invoice, User
+
+
+class RoleBody(BaseModel):
+    role: str
+
+
+def get_current_user() -> User:
+    return User(id=1, email="a@test.com", role="user")
+
+
+app = FastAPI()
+
+
+@app.get("/invoices/{id}")
+def get_invoice(id: int, user: User = Depends(get_current_user)):
+    return {}
+
+
+@app.put("/users/{user_id}/role")
+def update_role(user_id: int, body: RoleBody, user: User = Depends(get_current_user)):
+    return {}
+'''
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        target_dir = os.path.join(tmp_dir, "target_app")
+        os.makedirs(target_dir, exist_ok=True)
+        with open(os.path.join(target_dir, "__init__.py"), "w", encoding="utf-8") as f:
+            f.write("")
+        with open(os.path.join(target_dir, "models.py"), "w", encoding="utf-8") as f:
+            f.write(models_code)
+        with open(os.path.join(target_dir, "main.py"), "w", encoding="utf-8") as f:
+            f.write(main_code)
+
+        facts_file = os.path.join(tmp_dir, "output", "facts.json")
+        facts = extract_from_repo(tmp_dir, output_file=facts_file)
+
+    assert facts["app"]["entry"] == "target_app/main.py"
+    model_names = {m["name"] for m in facts["models"]}
+    assert {"User", "Invoice"}.issubset(model_names)
+    routes_by_key = {(r["method"], r["route"]): r for r in facts["routes"]}
+    assert routes_by_key[("GET", "/invoices/{id}")]["request_model"] is None
+    assert routes_by_key[("PUT", "/users/{user_id}/role")]["object"] == "User"
 
 
 if __name__ == "__main__":

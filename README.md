@@ -19,6 +19,8 @@ Run the authorization check CLI:
 python cli.py run --repo . --url http://localhost:8000 --output output
 ```
 
+> Note: The `engine` currently runs on hardcoded demo data (`--url` is only used to format PoC curl commands and does not yet perform live HTTP requests against the target server).
+
 Run tests:
 
 ```bash

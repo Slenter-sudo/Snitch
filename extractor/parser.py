@@ -108,6 +108,19 @@ def _unwrap_annotation(annotation: Any) -> Any:
     return annotation
 
 
+def _is_depends_param(param: inspect.Parameter, dep_names: set[str]) -> bool:
+    """Return True if a route parameter is a FastAPI Depends/Security dependency."""
+    if param.name in dep_names:
+        return True
+    if hasattr(param.default, "dependency"):
+        return True
+    if get_origin(param.annotation) is Annotated:
+        for meta in get_args(param.annotation)[1:]:
+            if hasattr(meta, "dependency"):
+                return True
+    return False
+
+
 def _extract_request_model(route: APIRoute) -> str | None:
     """Extract the request body Pydantic model name for an APIRoute, if any."""
     body_field = getattr(route, "body_field", None)
@@ -124,7 +137,15 @@ def _extract_request_model(route: APIRoute) -> str | None:
     except (TypeError, ValueError):
         return None
 
+    dep_names = {
+        dep.name
+        for dep in getattr(route.dependant, "dependencies", ())
+        if getattr(dep, "name", None)
+    }
+
     for param in signature.parameters.values():
+        if _is_depends_param(param, dep_names):
+            continue
         annotation = _unwrap_annotation(param.annotation)
         if isinstance(annotation, type) and issubclass(annotation, BaseModel):
             return annotation.__name__
@@ -218,6 +239,14 @@ def _relative_path(file_path: str) -> str:
     return rel.replace("\\", "/")
 
 
+def _safe_getsourcefile(obj: Any) -> str | None:
+    """Safely return inspect.getsourcefile(obj) without raising TypeError."""
+    try:
+        return inspect.getsourcefile(obj)
+    except TypeError:
+        return None
+
+
 def _resolve_entry_path(app: FastAPI, entry: str | None) -> str:
     """Determine the relative entry file path for the target FastAPI application."""
     if entry:
@@ -225,7 +254,7 @@ def _resolve_entry_path(app: FastAPI, entry: str | None) -> str:
 
     for route in app.routes:
         if isinstance(route, APIRoute):
-            src_file = inspect.getsourcefile(route.endpoint)
+            src_file = _safe_getsourcefile(route.endpoint)
             if src_file:
                 return _relative_path(src_file)
 
@@ -234,7 +263,7 @@ def _resolve_entry_path(app: FastAPI, entry: str | None) -> str:
 
 def _resolve_source(route: APIRoute, default_entry: str) -> str:
     """Resolve '<file>:<line>' source location for a route endpoint."""
-    src_file = inspect.getsourcefile(route.endpoint)
+    src_file = _safe_getsourcefile(route.endpoint)
     display_file = _relative_path(src_file) if src_file else default_entry
     try:
         _, lineno = inspect.getsourcelines(route.endpoint)
@@ -411,29 +440,65 @@ def _collect_repo_models(module: Any, repo_abs: str) -> list[type]:
                 if req_name:
                     request_model_names.add(req_name)
 
-    models: list[type] = []
+    modules_to_scan = [module]
+    for obj in list(vars(module).values()):
+        if inspect.ismodule(obj):
+            mod_file = _safe_getsourcefile(obj)
+            if mod_file and os.path.abspath(mod_file).startswith(repo_abs):
+                modules_to_scan.append(obj)
+
+    candidates: list[tuple[type, bool]] = []
     seen_names: set[str] = set()
-    for obj in vars(module).values():
-        if not isinstance(obj, type) or obj is BaseModel or obj.__name__ in seen_names:
-            continue
-        is_orm = hasattr(obj, "__table__") or hasattr(obj, "__mapper__")
-        obj_file = inspect.getsourcefile(obj)
-        in_repo = bool(
-            obj_file and os.path.abspath(obj_file).startswith(repo_abs)
-        )
-        if not (is_orm or in_repo):
-            continue
-        if obj.__name__ in request_model_names:
-            continue
-        if issubclass(obj, BaseModel) and not is_orm:
-            fields = _extract_model_fields(obj)
-            if not any(f in fields for f in OWNERSHIP_FIELD_CANDIDATES) and obj.__name__.endswith(
-                ("Body", "Request", "Response", "Schema", "Create", "Update")
+    for mod in modules_to_scan:
+        for obj in vars(mod).values():
+            if not isinstance(obj, type) or obj is BaseModel or obj.__name__ in seen_names:
+                continue
+            if obj.__name__ in ("Base", "DeclarativeBase", "SQLModel") or getattr(
+                obj, "__abstract__", False
             ):
                 continue
-        seen_names.add(obj.__name__)
-        models.append(obj)
-    return models
+            is_orm = hasattr(obj, "__table__") or hasattr(obj, "__mapper__")
+            obj_file = _safe_getsourcefile(obj)
+            in_repo = bool(
+                obj_file and os.path.abspath(obj_file).startswith(repo_abs)
+            )
+            if not (is_orm or in_repo):
+                continue
+            if obj.__name__ in request_model_names:
+                continue
+            if issubclass(obj, BaseModel) and not is_orm:
+                fields = _extract_model_fields(obj)
+                if not any(f in fields for f in OWNERSHIP_FIELD_CANDIDATES) and obj.__name__.endswith(
+                    ("Body", "Request", "Response", "Schema", "Create", "Update", "Out")
+                ):
+                    continue
+            seen_names.add(obj.__name__)
+            candidates.append((obj, is_orm))
+
+    has_orm = any(is_orm for _, is_orm in candidates)
+    if has_orm:
+        return [obj for obj, is_orm in candidates if is_orm]
+    return [obj for obj, _ in candidates]
+
+
+def _resolve_import_target(candidate: str, repo_abs: str) -> tuple[str, list[str]]:
+    """Determine module name (preserving package hierarchy if __init__.py exists) and sys.path roots."""
+    candidate_dir = os.path.dirname(candidate)
+    if not os.path.isfile(os.path.join(candidate_dir, "__init__.py")):
+        return f"_snitch_target_app_{abs(hash(candidate))}", [candidate_dir, repo_abs]
+
+    parts = [os.path.splitext(os.path.basename(candidate))[0]]
+    cur = candidate_dir
+    while os.path.isfile(os.path.join(cur, "__init__.py")):
+        parts.append(os.path.basename(cur))
+        parent = os.path.dirname(cur)
+        if parent == cur or not os.path.abspath(parent).startswith(repo_abs):
+            break
+        cur = parent
+
+    package_root_parent = os.path.dirname(cur) if os.path.isfile(os.path.join(cur, "__init__.py")) else cur
+    module_name = ".".join(reversed(parts))
+    return module_name, [package_root_parent, repo_abs]
 
 
 def extract_from_repo(
@@ -461,15 +526,20 @@ def extract_from_repo(
     )
 
     for candidate in candidates:
-        added_path = False
-        if repo_abs not in sys.path:
-            sys.path.insert(0, repo_abs)
-            added_path = True
+        module_name, path_roots = _resolve_import_target(candidate, repo_abs)
+        added_paths: list[str] = []
+        for path_entry in path_roots:
+            if path_entry and path_entry not in sys.path:
+                sys.path.insert(0, path_entry)
+                added_paths.append(path_entry)
+
+        before_modules = set(sys.modules.keys())
         try:
-            spec = importlib.util.spec_from_file_location("_snitch_target_app", candidate)
+            spec = importlib.util.spec_from_file_location(module_name, candidate)
             if spec is None or spec.loader is None:
                 continue
             module = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = module
             spec.loader.exec_module(module)
             app_obj = next(
                 (obj for obj in vars(module).values() if isinstance(obj, FastAPI)),
@@ -484,12 +554,22 @@ def extract_from_repo(
                     models=models,
                     entry=entry,
                 )
-        except Exception:
+        except Exception as exc:
+            print(f"Warning: failed to load target from {candidate}: {exc}")
             continue
         finally:
-            if added_path and repo_abs in sys.path:
-                sys.path.remove(repo_abs)
+            for mod_key in set(sys.modules.keys()) - before_modules:
+                mod_obj = sys.modules.get(mod_key)
+                mod_file = _safe_getsourcefile(mod_obj) if mod_obj is not None else None
+                if mod_key == module_name or (
+                    mod_file and os.path.abspath(mod_file).startswith(repo_abs)
+                ):
+                    sys.modules.pop(mod_key, None)
+            for path_entry in added_paths:
+                if path_entry in sys.path:
+                    sys.path.remove(path_entry)
 
+    print("Warning: no FastAPI target found in repository, falling back to built-in mock target")
     mock_app, mock_models, mock_entry = build_mock_target()
     return extract_routes_to_facts(
         mock_app,
