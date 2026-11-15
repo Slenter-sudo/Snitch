@@ -3,6 +3,7 @@
 Starlette's TestClient is an httpx.Client, so the provisioner code runs unchanged.
 """
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -106,3 +107,58 @@ def test_write_cells_run_last():
 def test_wrong_admin_password_gives_clear_error(client):
     with pytest.raises(ProvisionError, match="login as admin failed: HTTP 401"):
         provision(client, admin_email=ADMIN_EMAIL, admin_password="wrong")
+
+
+# --- edge cases from the review -------------------------------------------------
+
+
+def _fake_server(invoice_reply):
+    """A fake app: signup/login work, POST /invoices answers with `invoice_reply(request)`."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/signup":
+            return httpx.Response(200, json={"id": 7})
+        if request.url.path == "/login":
+            return httpx.Response(200, json={"token": "t"})
+        return invoice_reply(request)
+
+    return httpx.Client(base_url="http://fake", transport=httpx.MockTransport(handler))
+
+
+def test_non_json_reply_gives_provision_error():
+    client = _fake_server(lambda r: httpx.Response(200, text="<html>MARKER oops</html>"))
+    with pytest.raises(ProvisionError, match="not JSON"):
+        provision(client)
+
+
+def test_reply_without_id_gives_provision_error():
+    def no_id(request):
+        note = request.read().decode()  # echo the secret back, but no "id"
+        return httpx.Response(200, json={"echo": note})
+
+    with pytest.raises(ProvisionError, match="no usable 'id'"):
+        provision(_fake_server(no_id))
+
+
+def test_non_json_login_gives_provision_error():
+    def handler(request):
+        if request.url.path == "/signup":
+            return httpx.Response(200, json={"id": 1})
+        return httpx.Response(200, text="ok")
+
+    client = httpx.Client(base_url="http://fake", transport=httpx.MockTransport(handler))
+    with pytest.raises(ProvisionError, match="login as owner: reply is not JSON"):
+        provision(client)
+
+
+@pytest.mark.parametrize("email,password", [(ADMIN_EMAIL, None), (None, ADMIN_PASSWORD)])
+def test_half_admin_credentials_are_rejected(client, email, password):
+    with pytest.raises(ProvisionError, match="both admin_email and admin_password"):
+        provision(client, admin_email=email, admin_password=password)
+
+
+def test_missing_admin_role_is_clear_for_the_engine(client):
+    session = provision(client)  # no admin credentials
+    assert session.has_role("owner") and session.has_role("other") and session.has_role("anon")
+    assert not session.has_role("admin")
+    with pytest.raises(ProvisionError, match="no 'admin' account"):
+        session.headers("admin")

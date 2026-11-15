@@ -66,10 +66,19 @@ class Session:
         """{role: token} for every logged-in role. "anon" never has a token."""
         return {role: acc.token for role, acc in self.accounts.items()}
 
+    def has_role(self, role: str) -> bool:
+        """True if this run can act as `role`. "anon" always works; "admin" only if it was logged in.
+
+        The engine should mark a cell UNKNOWN (not SAFE) when the role is missing.
+        """
+        return role == "anon" or role in self.accounts
+
     def headers(self, role: str) -> dict[str, str]:
-        """Auth headers for a role; empty for "anon"."""
+        """Auth headers for a role; empty for "anon". Raises ProvisionError for a missing role."""
         if role == "anon":
             return {}
+        if role not in self.accounts:
+            raise ProvisionError(f"no '{role}' account in this run (for admin, pass admin credentials)")
         return self.accounts[role].headers
 
 
@@ -88,6 +97,14 @@ def _fail(what: str, response: httpx.Response) -> ProvisionError:
     return ProvisionError(f"{what} failed: HTTP {response.status_code} {body}")
 
 
+def _json(response: httpx.Response, what: str) -> Any:
+    """Parse a JSON reply, or raise ProvisionError (never a bare ValueError)."""
+    try:
+        return response.json()
+    except ValueError as exc:
+        raise ProvisionError(f"{what}: reply is not JSON ({response.text[:100]!r})") from exc
+
+
 def _read_token(data: Any) -> str | None:
     if isinstance(data, dict):
         for key in TOKEN_KEYS:
@@ -103,7 +120,7 @@ def login(client: httpx.Client, email: str, password: str, role: str) -> Account
     response = client.post("/login", json={"email": email, "password": password})
     if response.status_code != 200:
         raise _fail(f"login as {role}", response)
-    token = _read_token(response.json())
+    token = _read_token(_json(response, f"login as {role}"))
     if token is None:
         raise ProvisionError(f"login as {role}: no token in reply")
     return Account(role=role, email=email, password=password, token=token)
@@ -117,9 +134,10 @@ def signup_and_login(client: httpx.Client, role: str, run_id: str, label: str | 
     response = client.post("/signup", json={"email": email, "password": password})
     if response.status_code not in (200, 201):
         raise _fail(f"signup for {role}", response)
+    # The user id is nice to have (BFLA cells target it), so a reply without it is not fatal.
     try:
-        user_id = response.json().get("id")
-    except (ValueError, AttributeError):
+        user_id = int(response.json()["id"])
+    except (ValueError, KeyError, TypeError):
         user_id = None
 
     account = login(client, email, password, role)
@@ -134,10 +152,14 @@ def plant_invoice(client: httpx.Client, owner: Account, amount: float = 100.0) -
     response = client.post("/invoices", json={"amount": amount, "note": secret}, headers=owner.headers)
     if response.status_code not in (200, 201):
         raise _fail("creating the planted invoice", response)
-    data = response.json()
+    data = _json(response, "creating the planted invoice")
     if secret not in response.text:
         raise ProvisionError("the planted invoice does not echo its secret; cannot verify planting")
-    return PlantedObject(object="Invoice", id=int(data["id"]), owner_role=owner.role, secret=secret)
+    try:
+        invoice_id = int(data["id"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ProvisionError("creating the planted invoice: reply has no usable 'id'") from exc
+    return PlantedObject(object="Invoice", id=invoice_id, owner_role=owner.role, secret=secret)
 
 
 # --- main entry points ----------------------------------------------------------
@@ -152,6 +174,9 @@ def provision(
     Every run uses new e-mail addresses, so scanning the same app twice never hits
     "email already registered".
     """
+    if bool(admin_email) != bool(admin_password):
+        raise ProvisionError("give both admin_email and admin_password, or neither")
+
     session = Session(run_id=run_id or new_run_id())
     session.accounts["owner"] = signup_and_login(client, "owner", session.run_id, label="userA")
     session.accounts["other"] = signup_and_login(client, "other", session.run_id, label="userB")
