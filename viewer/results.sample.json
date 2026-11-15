@@ -1,0 +1,342 @@
+[
+    {
+        "object": "Invoice",
+        "action": "read",
+        "route": "/invoices/{id}",
+        "method": "GET",
+        "role": "owner",
+        "intended": "ALLOW",
+        "status": "SAFE",
+        "http_status": 200,
+        "secret_found": true,
+        "breach": false,
+        "poc": {
+            "curl": "",
+            "response": "",
+            "fix": ""
+        }
+    },
+    {
+        "object": "Invoice",
+        "action": "read",
+        "route": "/invoices/{id}",
+        "method": "GET",
+        "role": "other",
+        "intended": "DENY",
+        "status": "BREACH",
+        "http_status": 200,
+        "secret_found": true,
+        "breach": true,
+        "poc": {
+            "curl": "curl -X GET http://localhost:8000/invoices/1 -H 'Authorization: Bearer <other_token>'",
+            "response": "{\"id\":1,\"owner_id\":2,\"amount\":100.0,\"note\":\"MARKER-d07cd3\"}",
+            "fix": "Check invoice.owner_id == current user before returning it."
+        }
+    },
+    {
+        "object": "Invoice",
+        "action": "read",
+        "route": "/invoices/{id}",
+        "method": "GET",
+        "role": "admin",
+        "intended": "ALLOW",
+        "status": "SAFE",
+        "http_status": 200,
+        "secret_found": true,
+        "breach": false,
+        "poc": {
+            "curl": "",
+            "response": "",
+            "fix": ""
+        }
+    },
+    {
+        "object": "Invoice",
+        "action": "read",
+        "route": "/invoices/{id}",
+        "method": "GET",
+        "role": "anon",
+        "intended": "DENY",
+        "status": "SAFE",
+        "http_status": 401,
+        "secret_found": false,
+        "breach": false,
+        "poc": {
+            "curl": "",
+            "response": "",
+            "fix": ""
+        }
+    },
+    {
+        "object": "Invoice",
+        "action": "create",
+        "route": "/invoices",
+        "method": "POST",
+        "role": "owner",
+        "intended": "ALLOW",
+        "status": "SAFE",
+        "http_status": 200,
+        "secret_found": false,
+        "breach": false,
+        "poc": {
+            "curl": "",
+            "response": "",
+            "fix": ""
+        }
+    },
+    {
+        "object": "Invoice",
+        "action": "create",
+        "route": "/invoices",
+        "method": "POST",
+        "role": "other",
+        "intended": "ALLOW",
+        "status": "SAFE",
+        "http_status": 200,
+        "secret_found": false,
+        "breach": false,
+        "poc": {
+            "curl": "",
+            "response": "",
+            "fix": ""
+        }
+    },
+    {
+        "object": "Invoice",
+        "action": "create",
+        "route": "/invoices",
+        "method": "POST",
+        "role": "admin",
+        "intended": "ALLOW",
+        "status": "SAFE",
+        "http_status": 200,
+        "secret_found": false,
+        "breach": false,
+        "poc": {
+            "curl": "",
+            "response": "",
+            "fix": ""
+        }
+    },
+    {
+        "object": "Invoice",
+        "action": "create",
+        "route": "/invoices",
+        "method": "POST",
+        "role": "anon",
+        "intended": "DENY",
+        "status": "SAFE",
+        "http_status": 401,
+        "secret_found": false,
+        "breach": false,
+        "poc": {
+            "curl": "",
+            "response": "",
+            "fix": ""
+        }
+    },
+    {
+        "object": "Invoice",
+        "action": "delete",
+        "route": "/invoices/{id}",
+        "method": "DELETE",
+        "role": "owner",
+        "intended": "ALLOW",
+        "status": "SAFE",
+        "http_status": 200,
+        "secret_found": false,
+        "breach": false,
+        "poc": {
+            "curl": "",
+            "response": "",
+            "fix": ""
+        }
+    },
+    {
+        "object": "Invoice",
+        "action": "delete",
+        "route": "/invoices/{id}",
+        "method": "DELETE",
+        "role": "other",
+        "intended": "DENY",
+        "status": "SAFE",
+        "http_status": 403,
+        "secret_found": false,
+        "breach": false,
+        "poc": {
+            "curl": "",
+            "response": "",
+            "fix": ""
+        }
+    },
+    {
+        "object": "Invoice",
+        "action": "delete",
+        "route": "/invoices/{id}",
+        "method": "DELETE",
+        "role": "admin",
+        "intended": "ALLOW",
+        "status": "UNKNOWN",
+        "http_status": null,
+        "secret_found": false,
+        "breach": false,
+        "poc": {
+            "curl": "",
+            "response": "",
+            "fix": ""
+        }
+    },
+    {
+        "object": "Invoice",
+        "action": "delete",
+        "route": "/invoices/{id}",
+        "method": "DELETE",
+        "role": "anon",
+        "intended": "DENY",
+        "status": "SAFE",
+        "http_status": 401,
+        "secret_found": false,
+        "breach": false,
+        "poc": {
+            "curl": "",
+            "response": "",
+            "fix": ""
+        }
+    },
+    {
+        "object": "User",
+        "action": "update_role",
+        "route": "/users/{user_id}/role",
+        "method": "PUT",
+        "role": "owner",
+        "intended": "DENY",
+        "status": "BREACH",
+        "http_status": 200,
+        "secret_found": false,
+        "breach": true,
+        "poc": {
+            "curl": "curl -X PUT http://localhost:8000/users/2/role -H 'Authorization: Bearer <owner_token>' -H 'Content-Type: application/json' -d '{\"role\":\"admin\"}'",
+            "response": "{\"id\":2,\"email\":\"snitch-b5c6-userA@snitch.test\",\"role\":\"admin\"}",
+            "fix": "Require the admin role before changing roles."
+        }
+    },
+    {
+        "object": "User",
+        "action": "update_role",
+        "route": "/users/{user_id}/role",
+        "method": "PUT",
+        "role": "other",
+        "intended": "DENY",
+        "status": "BREACH",
+        "http_status": 200,
+        "secret_found": false,
+        "breach": true,
+        "poc": {
+            "curl": "curl -X PUT http://localhost:8000/users/3/role -H 'Authorization: Bearer <other_token>' -H 'Content-Type: application/json' -d '{\"role\":\"admin\"}'",
+            "response": "{\"id\":3,\"email\":\"snitch-b5c6-userB@snitch.test\",\"role\":\"admin\"}",
+            "fix": "Require the admin role before changing roles."
+        }
+    },
+    {
+        "object": "User",
+        "action": "update_role",
+        "route": "/users/{user_id}/role",
+        "method": "PUT",
+        "role": "admin",
+        "intended": "ALLOW",
+        "status": "SAFE",
+        "http_status": 200,
+        "secret_found": false,
+        "breach": false,
+        "poc": {
+            "curl": "",
+            "response": "",
+            "fix": ""
+        }
+    },
+    {
+        "object": "User",
+        "action": "update_role",
+        "route": "/users/{user_id}/role",
+        "method": "PUT",
+        "role": "anon",
+        "intended": "DENY",
+        "status": "SAFE",
+        "http_status": 401,
+        "secret_found": false,
+        "breach": false,
+        "poc": {
+            "curl": "",
+            "response": "",
+            "fix": ""
+        }
+    },
+    {
+        "object": "User",
+        "action": "list",
+        "route": "/admin/users",
+        "method": "GET",
+        "role": "owner",
+        "intended": "DENY",
+        "status": "SAFE",
+        "http_status": 403,
+        "secret_found": false,
+        "breach": false,
+        "poc": {
+            "curl": "",
+            "response": "",
+            "fix": ""
+        }
+    },
+    {
+        "object": "User",
+        "action": "list",
+        "route": "/admin/users",
+        "method": "GET",
+        "role": "other",
+        "intended": "DENY",
+        "status": "SAFE",
+        "http_status": 403,
+        "secret_found": false,
+        "breach": false,
+        "poc": {
+            "curl": "",
+            "response": "",
+            "fix": ""
+        }
+    },
+    {
+        "object": "User",
+        "action": "list",
+        "route": "/admin/users",
+        "method": "GET",
+        "role": "admin",
+        "intended": "ALLOW",
+        "status": "SAFE",
+        "http_status": 200,
+        "secret_found": false,
+        "breach": false,
+        "poc": {
+            "curl": "",
+            "response": "",
+            "fix": ""
+        }
+    },
+    {
+        "object": "User",
+        "action": "list",
+        "route": "/admin/users",
+        "method": "GET",
+        "role": "anon",
+        "intended": "DENY",
+        "status": "SAFE",
+        "http_status": 401,
+        "secret_found": false,
+        "breach": false,
+        "poc": {
+            "curl": "",
+            "response": "",
+            "fix": ""
+        }
+    }
+]

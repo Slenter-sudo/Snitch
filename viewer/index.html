@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Snitch matrix</title>
+<style>
+  :root {
+    --bg: #f7f7f5;
+    --surface: #ffffff;
+    --text: #1d1d1b;
+    --muted: #6b6b66;
+    --border: #e2e1dc;
+    --breach: #c62828;
+    --breach-bg: #fdecea;
+    --safe: #2e7d32;
+    --safe-bg: #e9f5ea;
+    --unknown: #6b6b66;
+    --unknown-bg: #efefec;
+    --focus: #1a5fd0;
+    --code-bg: #f1f0ec;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #151514;
+      --surface: #1e1e1c;
+      --text: #ecebe6;
+      --muted: #a3a29b;
+      --border: #34332f;
+      --breach: #ff8a80;
+      --breach-bg: #3b1d1b;
+      --safe: #81c784;
+      --safe-bg: #1c2f1d;
+      --unknown: #b3b2ab;
+      --unknown-bg: #2a2a27;
+      --focus: #7aa7ff;
+      --code-bg: #262623;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 15px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 1080px; margin: 0 auto; padding: 24px 16px 48px; }
+  header h1 { margin: 0; font-size: 22px; letter-spacing: -0.01em; }
+  header p { margin: 4px 0 0; color: var(--muted); }
+
+  .banner {
+    margin: 16px 0 0; padding: 10px 12px; border-radius: 8px;
+    background: var(--unknown-bg); color: var(--text); font-size: 14px;
+  }
+  .banner.error { background: var(--breach-bg); }
+  .banner[hidden] { display: none; }
+
+  .summary { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 10px; border-radius: 999px; font-size: 14px;
+    border: 1px solid var(--border); background: var(--surface);
+  }
+  .pill b { font-variant-numeric: tabular-nums; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+  .dot.BREACH { background: var(--breach); }
+  .dot.SAFE { background: var(--safe); }
+  .dot.UNKNOWN { background: var(--unknown); }
+
+  .table-wrap {
+    overflow-x: auto; background: var(--surface);
+    border: 1px solid var(--border); border-radius: 10px;
+  }
+  table { width: 100%; border-collapse: collapse; min-width: 640px; }
+  th, td { border-bottom: 1px solid var(--border); text-align: left; }
+  tr:last-child td { border-bottom: none; }
+  thead th {
+    padding: 10px 12px; font-size: 13px; font-weight: 600;
+    color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em;
+  }
+  tbody th { padding: 10px 12px; font-weight: 500; vertical-align: top; width: 30%; }
+  .row-title { display: block; }
+  .row-route { display: block; color: var(--muted); font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; margin-top: 2px; }
+  td { padding: 6px; }
+  /* Keep the row names visible while the grid scrolls sideways on small screens. */
+  thead th:first-child, tbody th { position: sticky; left: 0; background: var(--surface); z-index: 1; }
+
+  .cell {
+    width: 100%; min-height: 58px; padding: 8px 10px; border-radius: 8px;
+    border: 1px solid transparent; text-align: left; cursor: pointer;
+    font: inherit; color: var(--text);
+    display: flex; flex-direction: column; gap: 2px;
+  }
+  .cell:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+  .cell .verdict { font-weight: 700; font-size: 13px; letter-spacing: 0.03em; }
+  .cell .meta { font-size: 12px; color: var(--muted); }
+  .cell.BREACH { background: var(--breach-bg); border-color: var(--breach); }
+  .cell.BREACH .verdict { color: var(--breach); }
+  .cell.SAFE { background: var(--safe-bg); }
+  .cell.SAFE .verdict { color: var(--safe); }
+  .cell.UNKNOWN { background: var(--unknown-bg); }
+  .cell.UNKNOWN .verdict { color: var(--unknown); }
+  .cell.missing {
+    background: transparent; border: 1px dashed var(--border); cursor: default;
+    color: var(--muted); justify-content: center;
+  }
+  .cell[aria-pressed="true"] { box-shadow: 0 0 0 2px var(--focus) inset; }
+
+  .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 16px 0 0; color: var(--muted); font-size: 14px; }
+  .controls label.file {
+    cursor: pointer; padding: 6px 12px; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--surface); color: var(--text);
+  }
+  .controls label.file:focus-within { outline: 2px solid var(--focus); outline-offset: 2px; }
+  .controls input[type=file] { position: absolute; width: 1px; height: 1px; opacity: 0; }
+  body.dragging main { outline: 2px dashed var(--focus); outline-offset: -8px; }
+
+  #details {
+    margin-top: 16px; padding: 16px; background: var(--surface);
+    border: 1px solid var(--border); border-radius: 10px;
+  }
+  #details[hidden] { display: none; }
+  #details h2 { margin: 0 0 4px; font-size: 17px; }
+  #details dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 12px 0; font-size: 14px; }
+  #details dt { color: var(--muted); }
+  #details dd { margin: 0; overflow-wrap: anywhere; }
+  #details h3 { margin: 14px 0 6px; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  pre {
+    margin: 0; padding: 10px 12px; border-radius: 8px; background: var(--code-bg);
+    font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+    white-space: pre-wrap; overflow-wrap: anywhere;
+  }
+  mark { background: var(--breach); color: var(--surface); padding: 0 2px; border-radius: 3px; }
+  .empty { color: var(--muted); font-style: italic; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Snitch authorization matrix</h1>
+    <p>Rows are object × action, columns are roles. Red is a proven breach, green is safe, grey is unknown.</p>
+  </header>
+
+  <p id="banner" class="banner" role="status" hidden></p>
+
+  <div class="controls">
+    <span id="source">Loading…</span>
+    <label class="file">Open results.json…<input id="file" type="file" accept=".json,application/json"></label>
+    <span>or drop a file on the page</span>
+  </div>
+
+  <div id="summary" class="summary" aria-live="polite"></div>
+
+  <div class="table-wrap">
+    <table id="matrix" aria-describedby="summary">
+      <thead></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+
+  <section id="details" aria-live="polite" hidden></section>
+</main>
+<script src="app.js"></script>
+</body>
+</html>
