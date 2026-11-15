@@ -3,6 +3,9 @@
 Starlette's TestClient is an httpx.Client, so the provisioner code runs unchanged.
 """
 
+import json
+import re
+
 import httpx
 import pytest
 from fastapi.testclient import TestClient
@@ -11,7 +14,9 @@ from provisioner import (
     ProvisionError,
     fresh_user,
     provision,
+    seed_map,
     write_cells_last,
+    write_seed_json,
 )
 from target_app.main import ADMIN_EMAIL, ADMIN_PASSWORD, app, reset_state
 
@@ -107,6 +112,39 @@ def test_write_cells_run_last():
 def test_wrong_admin_password_gives_clear_error(client):
     with pytest.raises(ProvisionError, match="login as admin failed: HTTP 401"):
         provision(client, admin_email=ADMIN_EMAIL, admin_password="wrong")
+
+
+# --- seed: one planted invoice per user ---------------------------------------------
+def test_each_user_owns_one_invoice_with_its_own_secret(client):
+    """Card acceptance: 2 invoices exist, each secret recorded against its owner."""
+    session = provision(client)
+    seeds = seed_map(session)
+
+    assert [s["owner"] for s in seeds] == ["owner", "other"]
+    assert len({s["invoice_id"] for s in seeds}) == 2
+    assert len({s["secret"] for s in seeds}) == 2
+    for s in seeds:
+        assert re.fullmatch(r"MARKER-[0-9a-f]{6}", s["secret"])
+        # The invoice really exists in the app and its own owner sees the secret.
+        reply = client.get(f"/invoices/{s['invoice_id']}", headers=session.headers(s["owner"]))
+        assert reply.status_code == 200
+        assert s["secret"] in reply.text
+    # The matrix's "owner" object is still the owner's invoice.
+    assert session.objects["Invoice"].owner_role == "owner"
+
+
+def test_seed_json_is_saved_without_tokens(client, tmp_path):
+    session = provision(client, admin_email=ADMIN_EMAIL, admin_password=ADMIN_PASSWORD)
+    path = tmp_path / "out" / "seed.json"
+    write_seed_json(session, str(path))
+
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data == seed_map(session)
+    assert all(set(item) == {"invoice_id", "owner", "secret"} for item in data)
+    text = path.read_text(encoding="utf-8")
+    for token in session.tokens.values():
+        assert token not in text
+    assert ADMIN_PASSWORD not in text
 
 
 # --- edge cases from the review -------------------------------------------------
