@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import tempfile
@@ -7,9 +8,17 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from fastapi import Depends, FastAPI
 from pydantic import BaseModel
 
-from engine.core import evaluate_cell, is_write_method
+from engine.core import (
+    _build_inprocess_target_client,
+    evaluate_cell,
+    is_write_method,
+    run_hardcoded_engine,
+    send,
+)
 from extractor.parser import extract_from_repo, extract_routes_to_facts
 from oracle.verdict import get_verdict, verdict
+from provisioner.core import provision
+from target_app.main import reset_state
 
 SECRET_MARKER = "SECRET_MARKER"
 
@@ -518,6 +527,126 @@ def list_users(admin: User = Depends(require_admin)):
         "require_admin",
         "get_current_user",
     ]
+
+
+def test_execution_helper_send_reads_invoice_as_other_user() -> None:
+    reset_state()
+    with _build_inprocess_target_client("http://127.0.0.1:8000") as client:
+        session = provision(client)
+        invoice = session.objects["Invoice"]
+        resp = send(
+            session.tokens["other"],
+            "GET",
+            f"/invoices/{invoice.id}",
+            client=client,
+        )
+    assert resp["status"] == 200
+    assert invoice.secret in resp["body"]
+    assert verdict(resp, invoice.secret, write=False, intended="DENY") == "BREACH"
+
+
+def test_run_hardcoded_engine_end_to_end_records_one_proven_breach() -> None:
+    reset_state()
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        results_file = os.path.join(tmp_dir, "results.json")
+        with _build_inprocess_target_client("http://127.0.0.1:8000") as client:
+            results = run_hardcoded_engine(
+                output_file=results_file,
+                base_url="http://127.0.0.1:8000",
+                client=client,
+            )
+
+        with open(results_file, "r", encoding="utf-8") as f:
+            saved_results = json.load(f)
+        with open(os.path.join(tmp_dir, "seed.json"), "r", encoding="utf-8") as f:
+            seed_data = json.load(f)
+
+    assert len(saved_results) == 5
+    assert results == saved_results
+    breaches = [r for r in saved_results if r["breach"]]
+    assert len(breaches) == 1
+    assert breaches[0]["status"] == "BREACH"
+    assert breaches[0]["role"] == "other"
+    assert breaches[0]["route"] == "/invoices/{id}"
+    assert breaches[0]["secret_found"] is True
+    assert seed_data[0]["secret"] in breaches[0]["poc"]["response"]
+
+
+def test_run_hardcoded_engine_with_fixed_target_records_zero_breaches() -> None:
+    prev_fixed = os.environ.get("FIXED")
+    os.environ["FIXED"] = "1"
+    reset_state()
+    try:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            results_file = os.path.join(tmp_dir, "results.json")
+            with _build_inprocess_target_client("http://127.0.0.1:8000") as client:
+                results = run_hardcoded_engine(
+                    output_file=results_file,
+                    base_url="http://127.0.0.1:8000",
+                    client=client,
+                )
+    finally:
+        if prev_fixed is None:
+            os.environ.pop("FIXED", None)
+        else:
+            os.environ["FIXED"] = prev_fixed
+        reset_state()
+
+    assert sum(1 for r in results if r["breach"]) == 0
+    other_read = next(r for r in results if r["role"] == "other" and r["method"] == "GET")
+    assert other_read["status"] == "SAFE"
+    assert other_read["http_status"] == 403
+
+
+def test_execution_helper_send_supports_account_object_template_and_anon() -> None:
+    reset_state()
+    with _build_inprocess_target_client("http://127.0.0.1:8000") as client:
+        session = provision(client)
+        invoice = session.objects["Invoice"]
+
+        # Account + PlantedObject template substitution
+        other_resp = send(
+            session.accounts["other"],
+            "GET",
+            "/invoices/{id}",
+            object_id=invoice,
+            client=client,
+        )
+        assert other_resp["status"] == 200
+        assert invoice.secret in other_resp["body"]
+
+        # Pre-prefixed Bearer token + integer object_id
+        bearer_resp = send(
+            f"Bearer {session.tokens['owner']}",
+            "GET",
+            "/invoices/{id}",
+            object_id=invoice.id,
+            client=client,
+        )
+        assert bearer_resp["status"] == 200
+        assert invoice.secret in bearer_resp["body"]
+
+        # Anonymous request (token=None)
+        anon_resp = send(
+            None,
+            "GET",
+            "/invoices/{id}",
+            object_id=invoice.id,
+            client=client,
+        )
+        assert anon_resp["status"] == 401
+
+        # JSON payload forwarding via json=...
+        role_resp = send(
+            session.accounts["other"],
+            "PUT",
+            "/users/{user_id}/role",
+            object_id=session.accounts["other"].user_id,
+            json={"role": "admin"},
+            client=client,
+        )
+        assert role_resp["status"] == 200
+        assert '"role": "admin"' in role_resp["body"] or '"role":"admin"' in role_resp["body"]
 
 
 if __name__ == "__main__":
