@@ -25,7 +25,9 @@ uvicorn target_app.main:app --host 127.0.0.1 --port 8000
 python cli.py run --repo . --url http://127.0.0.1:8000 --output output
 ```
 
-Snitch extracts routes statically into `output/facts.json`, provisions test users (`userA`/`userB`) with a planted secret (`output/seed.json`), sends live HTTP requests through the execution helper `engine.core.send`, evaluates responses via `oracle.verdict`, and saves verdicts to `output/results.json`.
+Optionally pass `--admin-email` and `--admin-password` to test admin-only cells (for example `--admin-email admin@demo.local --admin-password admin-demo-pass` on the demo target).
+
+Snitch extracts routes statically into `output/facts.json`, provisions test users (`userA`/`userB`) with planted secrets (`output/seed.json`), sends live HTTP requests through the execution helper `engine.core.send`, evaluates responses via `oracle.verdict`, and saves verdicts to `output/results.json`.
 
 Run tests:
 

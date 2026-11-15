@@ -8,8 +8,10 @@ from provisioner.core import (
     login,
     plant_invoice,
     provision,
+    seed_map,
     signup_and_login,
     write_cells_last,
+    write_seed_json,
 )
 
 __all__ = [
@@ -22,6 +24,8 @@ __all__ = [
     "login",
     "plant_invoice",
     "provision",
+    "seed_map",
     "signup_and_login",
     "write_cells_last",
+    "write_seed_json",
 ]

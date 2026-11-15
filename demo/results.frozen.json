@@ -28,8 +28,8 @@
         "secret_found": true,
         "breach": true,
         "poc": {
-            "curl": "curl -X GET http://localhost:8000/invoices/1 -H 'Authorization: Bearer <other_token>'",
-            "response": "{\"id\":1,\"owner_id\":2,\"amount\":100.0,\"note\":\"MARKER-ee4abd3b\"}",
+            "curl": "curl -X GET http://127.0.0.1:8000/invoices/1 -H 'Authorization: Bearer <other_token>'",
+            "response": "{\"id\":1,\"owner_id\":2,\"amount\":100.0,\"note\":\"MARKER-e3989c\"}",
             "fix": ""
         }
     },

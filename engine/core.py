@@ -6,13 +6,11 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
-from fastapi import HTTPException
-from pydantic import ValidationError
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from oracle.verdict import verdict
-from provisioner.core import provision, write_cells_last
+from provisioner.core import ProvisionError, provision, write_cells_last, write_seed_json
 
 WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
@@ -118,15 +116,13 @@ def send(
     base_url: str = "http://localhost:8000",
     client: httpx.Client | None = None,
     json: Any = None,
-    json_body: Any = None,
 ) -> dict[str, Any]:
     """Send an HTTP request as user X to object Y and return {'status': int | None, 'body': str}."""
     headers = _extract_auth_headers(token)
     target_path = _resolve_path(path, object_id=object_id)
-    payload = json_body if json_body is not None else json
     req_kwargs: dict[str, Any] = {"headers": headers}
-    if payload is not None:
-        req_kwargs["json"] = payload
+    if json is not None:
+        req_kwargs["json"] = json
 
     if client is not None:
         try:
@@ -146,76 +142,6 @@ def send(
         except httpx.HTTPError:
             return {"status": None, "body": ""}
     return {"status": None, "body": ""}
-
-
-def _to_jsonable(value: Any) -> Any:
-    """Convert Pydantic models or collections to JSON-serializable structures."""
-    if hasattr(value, "model_dump"):
-        return value.model_dump()
-    if isinstance(value, list):
-        return [_to_jsonable(item) for item in value]
-    if isinstance(value, dict):
-        return {k: _to_jsonable(v) for k, v in value.items()}
-    return value
-
-
-def _build_inprocess_target_client(base_url: str) -> httpx.Client:
-    """Build an in-process httpx.Client backed by target_app.main when no server is listening."""
-    from target_app import main as target_app_main
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        method = request.method.upper()
-        path = request.url.path
-        auth_header = request.headers.get("authorization")
-        payload = json.loads(request.content.decode("utf-8")) if request.content else {}
-
-        try:
-            if method == "POST" and path == "/signup":
-                body = target_app_main.SignupBody.model_validate(payload)
-                result = target_app_main.signup(body)
-                return httpx.Response(200, json=_to_jsonable(result))
-
-            if method == "POST" and path == "/login":
-                body = target_app_main.LoginBody.model_validate(payload)
-                result = target_app_main.login(body)
-                return httpx.Response(200, json=_to_jsonable(result))
-
-            if method == "POST" and path == "/invoices":
-                user = target_app_main.get_current_user(auth_header)
-                body = target_app_main.InvoiceBody.model_validate(payload)
-                result = target_app_main.create_invoice(body, user)
-                return httpx.Response(200, json=_to_jsonable(result))
-
-            if path.startswith("/invoices/") and method in ("GET", "DELETE"):
-                user = target_app_main.get_current_user(auth_header)
-                invoice_id = int(path.removeprefix("/invoices/"))
-                if method == "GET":
-                    result = target_app_main.read_invoice(invoice_id, user)
-                else:
-                    result = target_app_main.delete_invoice(invoice_id, user)
-                return httpx.Response(200, json=_to_jsonable(result))
-
-            if method == "PUT" and path.startswith("/users/") and path.endswith("/role"):
-                user = target_app_main.get_current_user(auth_header)
-                raw_id = path.removeprefix("/users/").removesuffix("/role")
-                user_id = int(raw_id)
-                body = target_app_main.RoleBody.model_validate(payload)
-                result = target_app_main.update_role(user_id, body, user)
-                return httpx.Response(200, json=_to_jsonable(result))
-
-            if method == "GET" and path == "/admin/users":
-                current = target_app_main.get_current_user(auth_header)
-                admin = target_app_main.require_admin(current)
-                result = target_app_main.list_users(admin)
-                return httpx.Response(200, json=_to_jsonable(result))
-
-            return httpx.Response(404, json={"detail": "Not Found"})
-        except HTTPException as exc:
-            return httpx.Response(exc.status_code, json={"detail": exc.detail})
-        except (ValidationError, ValueError, TypeError) as exc:
-            return httpx.Response(422, json={"detail": str(exc)})
-
-    return httpx.Client(base_url=base_url, transport=httpx.MockTransport(handler))
 
 
 def evaluate_cell(
@@ -261,27 +187,12 @@ def evaluate_cell(
     }
 
 
-def _save_seed_json(session: Any, output_file: str) -> None:
-    """Write owner <-> planted invoice id <-> secret map alongside output_file (no tokens)."""
-    output_dir = os.path.dirname(output_file)
-    seed_path = os.path.join(output_dir, "seed.json") if output_dir else "seed.json"
-    seeds = getattr(session, "seeds", None) or list(session.objects.values())
-    seed_data = [
-        {"invoice_id": item.id, "owner": item.owner_role, "secret": item.secret}
-        for item in seeds
-    ]
-    if output_dir:
-        os.makedirs(output_dir, exist_ok=True)
-    with open(seed_path, "w", encoding="utf-8") as f:
-        json.dump(seed_data, f, indent=4, ensure_ascii=False)
-
-
 def _open_target_session(
     normalized_url: str,
     admin_email: str | None = None,
     admin_password: str | None = None,
 ) -> tuple[httpx.Client, Any]:
-    """Try live HTTP endpoints (including 127.0.0.1 for localhost) before in-process fallback."""
+    """Connect to the running target HTTP server (trying 127.0.0.1 for localhost) or fail loudly."""
     for candidate_url in _candidate_urls(normalized_url):
         network_client = httpx.Client(base_url=candidate_url, timeout=10)
         try:
@@ -297,20 +208,10 @@ def _open_target_session(
             network_client.close()
             raise
 
-    print(
-        f"Warning: {normalized_url} is not reachable, using in-process target_app fallback"
+    raise ProvisionError(
+        f"Target not reachable at {normalized_url}, start it with: "
+        "uvicorn target_app.main:app --host 127.0.0.1 --port 8000"
     )
-    inprocess_client = _build_inprocess_target_client(normalized_url)
-    try:
-        session = provision(
-            inprocess_client,
-            admin_email=admin_email,
-            admin_password=admin_password,
-        )
-        return inprocess_client, session
-    except Exception:
-        inprocess_client.close()
-        raise
 
 
 def run_hardcoded_engine(
@@ -342,7 +243,9 @@ def run_hardcoded_engine(
                 admin_password=admin_password,
             )
 
-        _save_seed_json(session, output_file)
+        output_dir = os.path.dirname(output_file)
+        seed_path = os.path.join(output_dir, "seed.json") if output_dir else "seed.json"
+        write_seed_json(session, seed_path)
         invoice = session.objects["Invoice"]
 
         indexed_cells = [
@@ -382,9 +285,7 @@ def run_hardcoded_engine(
                         base_url=normalized_url,
                         client=active_client,
                     )
-                    object_changed = verify_resp["status"] == 404 or (
-                        invoice.secret not in (verify_resp.get("body") or "")
-                    )
+                    object_changed = verify_resp["status"] == 404
                 auth_flag = (
                     f" -H 'Authorization: Bearer <{role}_token>'"
                     if user_or_token is not None

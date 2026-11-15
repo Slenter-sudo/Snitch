@@ -2,14 +2,15 @@
 
     python -m provisioner --url http://127.0.0.1:8000
 
-Prints the created users and the planted invoice. Tokens are masked.
+Prints the created users and their planted invoices (tokens masked),
+and saves the owner <-> invoice id <-> secret map to output/seed.json.
 """
 
 import argparse
 
 import httpx
 
-from provisioner.core import ProvisionError, masked, provision
+from provisioner.core import ProvisionError, masked, provision, write_seed_json
 
 
 def main() -> int:
@@ -17,6 +18,7 @@ def main() -> int:
     parser.add_argument("--url", default="http://127.0.0.1:8000")
     parser.add_argument("--admin-email", default=None)
     parser.add_argument("--admin-password", default=None)
+    parser.add_argument("--seed-out", default="output/seed.json", help="where to save the seed map")
     args = parser.parse_args()
 
     try:
@@ -29,8 +31,10 @@ def main() -> int:
     print(f"Run {session.run_id}")
     for role, acc in session.accounts.items():
         print(f"  {role:6} {acc.email:40} id={acc.user_id} token={masked(acc.token)}")
-    inv = session.objects["Invoice"]
-    print(f"  planted Invoice id={inv.id} owner={inv.owner_role} secret={inv.secret}")
+    for seed in session.seeds:
+        print(f"  planted Invoice id={seed.id} owner={seed.owner_role} secret={seed.secret}")
+    write_seed_json(session, args.seed_out)
+    print(f"Seed map saved to {args.seed_out}")
     return 0
 
 
