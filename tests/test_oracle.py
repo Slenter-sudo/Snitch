@@ -451,6 +451,75 @@ def update_role(user_id: int, body: RoleBody, user: User = Depends(get_current_u
     assert real_app.title == "Snitch demo target (intentionally vulnerable)"
 
 
+def test_extractor_does_not_execute_repo_code_on_scan() -> None:
+    target_code = '''from fastapi import Depends, FastAPI
+from pydantic import BaseModel
+
+raise RuntimeError("Top-level code must not be executed during static scan")
+
+
+class User(BaseModel):
+    id: int
+    email: str
+    role: str
+
+
+class Invoice(BaseModel):
+    id: int
+    owner_id: int
+    note: str
+
+
+class RoleBody(BaseModel):
+    role: str
+
+
+def get_current_user() -> User:
+    return User(id=1, email="a@test.com", role="user")
+
+
+def require_admin(user: User = Depends(get_current_user)) -> User:
+    return user
+
+
+app = FastAPI()
+
+
+@app.get("/invoices/{id}")
+def get_invoice(id: int, user: User = Depends(get_current_user)):
+    return {}
+
+
+@app.put("/users/{user_id}/role")
+def update_role(user_id: int, body: RoleBody, user: User = Depends(get_current_user)):
+    return {}
+
+
+@app.get("/admin/users")
+def list_users(admin: User = Depends(require_admin)):
+    return []
+'''
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        target_dir = os.path.join(tmp_dir, "target_app")
+        os.makedirs(target_dir, exist_ok=True)
+        with open(os.path.join(target_dir, "main.py"), "w", encoding="utf-8") as f:
+            f.write(target_code)
+
+        facts_file = os.path.join(tmp_dir, "output", "facts.json")
+        facts = extract_from_repo(tmp_dir, output_file=facts_file)
+
+    assert facts["app"]["entry"] == "target_app/main.py"
+    model_names = {m["name"] for m in facts["models"]}
+    assert model_names == {"User", "Invoice"}
+    routes_by_key = {(r["method"], r["route"]): r for r in facts["routes"]}
+    assert routes_by_key[("GET", "/invoices/{id}")]["object"] == "Invoice"
+    assert routes_by_key[("PUT", "/users/{user_id}/role")]["request_model"] == "RoleBody"
+    assert routes_by_key[("GET", "/admin/users")]["guards"] == [
+        "require_admin",
+        "get_current_user",
+    ]
+
+
 if __name__ == "__main__":
     test_functions = [
         name
