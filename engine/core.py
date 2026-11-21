@@ -9,53 +9,137 @@ import httpx
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from extractor.parser import extract_from_repo
 from oracle.verdict import verdict
 from provisioner.core import ProvisionError, provision, write_cells_last, write_seed_json
 
 WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
-HARDCODED_INVOICE_CELLS = [
-    {
-        "object": "Invoice",
-        "action": "read",
-        "route": "/invoices/{id}",
-        "method": "GET",
-        "role": "owner",
-        "intended": "ALLOW",
-    },
-    {
-        "object": "Invoice",
-        "action": "read",
-        "route": "/invoices/{id}",
-        "method": "GET",
-        "role": "other",
-        "intended": "DENY",
-    },
-    {
-        "object": "Invoice",
-        "action": "read",
-        "route": "/invoices/{id}",
-        "method": "GET",
-        "role": "anon",
-        "intended": "DENY",
-    },
-    {
-        "object": "Invoice",
-        "action": "delete",
-        "route": "/invoices/{id}",
-        "method": "DELETE",
-        "role": "other",
-        "intended": "DENY",
-    },
-    {
-        "object": "Invoice",
-        "action": "delete",
-        "route": "/invoices/{id}",
-        "method": "DELETE",
-        "role": "admin",
-        "intended": "ALLOW",
-    },
-]
+
+def build_cells_from_facts(
+    facts_or_path: dict[str, Any] | str | os.PathLike[str],
+) -> list[dict[str, Any]]:
+    """Build BOLA/BFLA test cells directly from static extractor facts.json (no LLM)."""
+    if isinstance(facts_or_path, (str, os.PathLike)):
+        with open(facts_or_path, "r", encoding="utf-8") as f:
+            facts = json.load(f)
+    else:
+        facts = facts_or_path
+
+    model_ownership = {
+        m["name"]: m.get("ownership_field")
+        for m in facts.get("models", [])
+        if isinstance(m, dict) and m.get("name")
+    }
+
+    cells: list[dict[str, Any]] = []
+    for route_entry in facts.get("routes", []):
+        obj_name = route_entry.get("object")
+        ownership_field = route_entry.get("ownership_field") or (
+            model_ownership.get(obj_name) if obj_name else None
+        )
+        path_params = route_entry.get("path_params") or []
+        if not obj_name or not ownership_field or not path_params:
+            continue
+
+        route_path = route_entry["route"]
+        method = str(route_entry.get("method", "")).upper()
+        requires_auth = bool(route_entry.get("requires_auth", True))
+
+        if method == "GET":
+            cells.append(
+                {
+                    "object": obj_name,
+                    "action": "read",
+                    "route": route_path,
+                    "method": "GET",
+                    "role": "owner",
+                    "intended": "ALLOW",
+                }
+            )
+            cells.append(
+                {
+                    "object": obj_name,
+                    "action": "read",
+                    "route": route_path,
+                    "method": "GET",
+                    "role": "other",
+                    "intended": "DENY",
+                }
+            )
+            if requires_auth:
+                cells.append(
+                    {
+                        "object": obj_name,
+                        "action": "read",
+                        "route": route_path,
+                        "method": "GET",
+                        "role": "anon",
+                        "intended": "DENY",
+                    }
+                )
+        elif method == "DELETE":
+            cells.append(
+                {
+                    "object": obj_name,
+                    "action": "delete",
+                    "route": route_path,
+                    "method": "DELETE",
+                    "role": "other",
+                    "intended": "DENY",
+                }
+            )
+            cells.append(
+                {
+                    "object": obj_name,
+                    "action": "delete",
+                    "route": route_path,
+                    "method": "DELETE",
+                    "role": "admin",
+                    "intended": "ALLOW",
+                }
+            )
+        elif method in ("PUT", "PATCH"):
+            cells.append(
+                {
+                    "object": obj_name,
+                    "action": "update",
+                    "route": route_path,
+                    "method": method,
+                    "role": "other",
+                    "intended": "DENY",
+                }
+            )
+            cells.append(
+                {
+                    "object": obj_name,
+                    "action": "update",
+                    "route": route_path,
+                    "method": method,
+                    "role": "admin",
+                    "intended": "ALLOW",
+                }
+            )
+
+    return cells
+
+
+def _load_cells_for_run(
+    output_file: str,
+    facts: dict[str, Any] | None = None,
+    facts_file: str | None = None,
+) -> list[dict[str, Any]]:
+    """Resolve cells from explicit facts, facts_file, sibling facts.json, or static extraction."""
+    if facts is not None:
+        return build_cells_from_facts(facts)
+    if facts_file is not None:
+        return build_cells_from_facts(facts_file)
+
+    output_dir = os.path.dirname(output_file)
+    default_facts_path = os.path.join(output_dir, "facts.json") if output_dir else "facts.json"
+    if not os.path.isfile(default_facts_path):
+        extract_from_repo(".", output_file=default_facts_path)
+    return build_cells_from_facts(default_facts_path)
 
 
 def is_write_method(method: str) -> bool:
@@ -221,8 +305,10 @@ def run_hardcoded_engine(
     client: httpx.Client | None = None,
     admin_email: str | None = None,
     admin_password: str | None = None,
+    facts_file: str | None = None,
+    facts: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Provision users + secret, send live HTTP requests via send(), evaluate via oracle, and write results.json."""
+    """Provision users + secret, build cells from facts.json, send live HTTP requests, and write results.json."""
     print("Initialization of core")
     normalized_url = _normalize_base_url(base_url)
 
@@ -249,8 +335,13 @@ def run_hardcoded_engine(
         write_seed_json(session, seed_path)
         invoice = session.objects["Invoice"]
 
+        cells = _load_cells_for_run(
+            output_file=output_file,
+            facts=facts,
+            facts_file=facts_file,
+        )
         indexed_cells = [
-            {"_index": idx, **cell} for idx, cell in enumerate(HARDCODED_INVOICE_CELLS)
+            {"_index": idx, **cell} for idx, cell in enumerate(cells)
         ]
         ordered_cells = write_cells_last(indexed_cells)
 
@@ -260,7 +351,8 @@ def run_hardcoded_engine(
             cell = {k: v for k, v in entry.items() if k != "_index"}
             role = cell["role"]
             method = cell["method"].upper()
-            resolved_path = _resolve_path(cell["route"], object_id=invoice.id)
+            target_obj = session.objects.get(cell["object"]) or invoice
+            resolved_path = _resolve_path(cell["route"], object_id=target_obj.id)
 
             if not session.has_role(role):
                 resp = {"status": None, "body": ""}
@@ -272,7 +364,7 @@ def run_hardcoded_engine(
                     token=user_or_token,
                     method=method,
                     path=cell["route"],
-                    object_id=invoice,
+                    object_id=target_obj,
                     base_url=normalized_url,
                     client=active_client,
                 )
@@ -282,7 +374,7 @@ def run_hardcoded_engine(
                         token=session.accounts.get("owner"),
                         method="GET",
                         path=cell["route"],
-                        object_id=invoice,
+                        object_id=target_obj,
                         base_url=normalized_url,
                         client=active_client,
                     )
@@ -298,7 +390,7 @@ def run_hardcoded_engine(
                 cell=cell,
                 http_status=resp["status"],
                 response_body=resp["body"],
-                secret=invoice.secret,
+                secret=target_obj.secret,
                 curl_cmd=curl_cmd,
                 object_changed=object_changed,
             )
@@ -323,6 +415,7 @@ def run_hardcoded_engine(
     return results
 
 
+run_engine = run_hardcoded_engine
 run_herdcoded_engine = run_hardcoded_engine
 
 

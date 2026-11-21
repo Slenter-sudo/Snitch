@@ -67,6 +67,7 @@ def main() -> None:
                 base_url=args.url,
                 admin_email=args.admin_email,
                 admin_password=args.admin_password,
+                facts_file=facts_path,
             )
         except (ProvisionError, RuntimeError, httpx.HTTPError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
