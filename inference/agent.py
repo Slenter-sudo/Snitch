@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from typing import Any
 
 from openai import OpenAI
@@ -73,28 +74,110 @@ def _load_facts(facts_or_path: dict[str, Any] | str | os.PathLike[str]) -> dict[
     return facts
 
 
+def _slugify(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
+
+
 def derive_action_name(route_entry: dict[str, Any]) -> str:
-    """Derive a stable action name (read, list, create, delete, update, update_role) for a route."""
+    """Derive a stable action name distinguishing sub-resources after path parameters."""
     method = str(route_entry.get("method", "")).upper()
     route_path = str(route_entry.get("route", ""))
     path_params = route_entry.get("path_params") or []
 
+    segments = [seg for seg in route_path.strip("/").split("/") if seg]
+    param_indices = [
+        idx for idx, seg in enumerate(segments) if seg.startswith("{") and seg.endswith("}")
+    ]
+    tail_parts = [
+        _slugify(seg)
+        for seg in (segments[param_indices[-1] + 1 :] if param_indices else [])
+        if _slugify(seg)
+    ]
+    tail_slug = "_".join(tail_parts)
+
     if method == "GET":
-        return "read" if path_params else "list"
-    if method == "POST":
-        return "create"
-    if method == "DELETE":
-        return "delete"
-    if method in ("PUT", "PATCH"):
-        segments = [seg for seg in route_path.strip("/").split("/") if seg]
-        if (
-            len(segments) >= 2
-            and not (segments[-1].startswith("{") and segments[-1].endswith("}"))
-            and any(seg.startswith("{") and seg.endswith("}") for seg in segments[:-1])
-        ):
-            return f"update_{segments[-1].lower()}"
-        return "update"
-    return method.lower()
+        base = "read" if (path_params or param_indices) else "list"
+    elif method == "POST":
+        base = "create"
+    elif method == "DELETE":
+        base = "delete"
+    elif method in ("PUT", "PATCH"):
+        base = "update"
+    else:
+        base = method.lower()
+
+    return f"{base}_{tail_slug}" if tail_slug else base
+
+
+def _route_qualifier(route_path: str, object_name: str) -> str:
+    """Pick the most informative static path segment not matching the object name."""
+    obj_slug = _slugify(object_name)
+    obj_variants = {obj_slug, f"{obj_slug}s", f"{obj_slug}es"}
+    segments = [
+        _slugify(seg)
+        for seg in route_path.strip("/").split("/")
+        if seg and not (seg.startswith("{") and seg.endswith("}"))
+    ]
+    distinct = [seg for seg in segments if seg and seg not in obj_variants]
+    return "_".join(distinct)
+
+
+def _disambiguate_actions(rows: list[dict[str, Any]]) -> None:
+    """Ensure every (object, action) pair across routes is unique."""
+    groups: dict[tuple[str, str], list[int]] = {}
+    for idx, row in enumerate(rows):
+        groups.setdefault((row["object"], row["action"]), []).append(idx)
+
+    used_keys: set[tuple[str, str]] = {
+        key for key, idxs in groups.items() if len(idxs) == 1
+    }
+
+    for (obj_name, base_action), idxs in groups.items():
+        if len(idxs) <= 1:
+            continue
+
+        # Prefer routes without extra static qualifiers, then canonical HTTP verb order.
+        method_rank = {"GET": 0, "POST": 1, "PUT": 2, "PATCH": 3, "DELETE": 4}
+        ordered = sorted(
+            idxs,
+            key=lambda i: (
+                0 if not _route_qualifier(rows[i]["route"], obj_name) else 1,
+                method_rank.get(rows[i]["method"], 99),
+                i,
+            ),
+        )
+
+        seen_paths: set[str] = set()
+        for pos, row_idx in enumerate(ordered):
+            row = rows[row_idx]
+            path = row["route"]
+            method_suffix = row["method"].lower()
+            qualifier = _route_qualifier(path, obj_name)
+
+            if pos == 0:
+                candidate = base_action
+            elif path in seen_paths or any(
+                rows[other]["route"] == path for other in ordered if other != row_idx
+            ):
+                candidate = f"{base_action}_{method_suffix}"
+            elif qualifier:
+                candidate = f"{base_action}_{qualifier}"
+            else:
+                candidate = f"{base_action}_{method_suffix}"
+
+            # Guarantee uniqueness even if two routes still collide.
+            if (obj_name, candidate) in used_keys:
+                if qualifier and f"_{qualifier}" not in candidate:
+                    candidate = f"{base_action}_{qualifier}_{method_suffix}"
+                counter = 2
+                stem = candidate
+                while (obj_name, candidate) in used_keys:
+                    candidate = f"{stem}_{counter}"
+                    counter += 1
+
+            seen_paths.add(path)
+            used_keys.add((obj_name, candidate))
+            row["action"] = candidate
 
 
 def _expected_object_routes(facts: dict[str, Any]) -> list[dict[str, Any]]:
@@ -130,6 +213,7 @@ def _expected_object_routes(facts: dict[str, Any]) -> list[dict[str, Any]]:
                 "ownership_field": ownership_field,
             }
         )
+    _disambiguate_actions(rows)
     return rows
 
 
@@ -304,36 +388,52 @@ def infer_intended_matrix_heuristic(facts: dict[str, Any]) -> list[dict[str, Any
     return validate_intended_matrix(cells, facts=facts)
 
 
-def _call_llm_for_matrix(
+def _backfill_missing_cells(
+    raw_cells: Any,
+    *,
     facts: dict[str, Any],
+    expected_rows: list[dict[str, Any]],
+) -> list[dict[str, Any]] | None:
+    """Validate partial LLM cells and fill any omitted (object, action, role) entries heuristically."""
+    partial = validate_intended_matrix(raw_cells, facts=None)
+    row_by_key = {(row["object"], row["action"]): row for row in expected_rows}
+    known: dict[tuple[str, str, str], dict[str, Any]] = {
+        (c["object"], c["action"], c["role"]): c
+        for c in partial
+        if (c["object"], c["action"]) in row_by_key
+    }
+    if not known:
+        return None
+
+    filled: list[dict[str, Any]] = []
+    for row in expected_rows:
+        for role in ROLES:
+            cell_key = (row["object"], row["action"], role)
+            if cell_key not in known:
+                intended, reason, confidence = _decide_cell_policy(row, role)
+                filled.append(
+                    {
+                        "object": row["object"],
+                        "action": row["action"],
+                        "route": row["route"],
+                        "method": row["method"],
+                        "role": role,
+                        "intended": intended,
+                        "reason": reason,
+                        "confidence": confidence,
+                    }
+                )
+    return validate_intended_matrix(list(known.values()) + filled, facts=facts)
+
+
+def _request_llm_raw_cells(
     *,
     client: Any,
     model: str,
-) -> list[dict[str, Any]]:
-    """Send facts.json to a low-cost LLM and parse strict intended_matrix JSON."""
-    expected_rows = _expected_object_routes(facts)
-    if not expected_rows:
-        raise InferenceError("No object-scoped routes found in facts.json.")
-
-    system_prompt = (
-        "You are an API authorization policy analyzer for Snitch. "
-        "Given static route and model facts, decide the INTENDED authorization policy "
-        "(what SHOULD be allowed or denied in a secure application, not whether guards currently look weak). "
-        "Return STRICT JSON ONLY as {\"cells\": [...]}. "
-        "Generate exactly one cell for every (object, action) row and every role in [\"owner\", \"other\", \"admin\", \"anon\"]. "
-        "Each cell must have exact keys: object, action, route, method, role, intended (ALLOW or DENY), "
-        "reason (one short sentence), confidence (number between 0 and 1). "
-        "Rules: "
-        "1) Unauthenticated (anon) must be DENY when requires_auth is true. "
-        "2) Resource routes on models with an ownership_field (e.g. reading/updating/deleting another user's Invoice) must be ALLOW for owner and admin, and DENY for other. "
-        "3) Role-changing routes (e.g. update_role) and /admin routes must be ALLOW only for admin and DENY for owner, other, and anon."
-    )
-    user_payload = {
-        "roles": list(ROLES),
-        "models": facts.get("models", []),
-        "rows": expected_rows,
-    }
-
+    system_prompt: str,
+    user_payload: dict[str, Any],
+) -> Any:
+    """Send a single strict-JSON request to the LLM client and extract raw cell objects."""
     try:
         response = client.chat.completions.create(
             model=model,
@@ -362,13 +462,82 @@ def _call_llm_for_matrix(
         raise InferenceError(f"LLM did not return valid strict JSON: {exc}") from exc
 
     if isinstance(parsed, dict):
-        raw_cells = parsed.get("cells") or parsed.get("intended_matrix") or parsed.get("matrix")
-    elif isinstance(parsed, list):
-        raw_cells = parsed
-    else:
-        raw_cells = None
+        return parsed.get("cells") or parsed.get("intended_matrix") or parsed.get("matrix")
+    if isinstance(parsed, list):
+        return parsed
+    return None
 
-    return validate_intended_matrix(raw_cells, facts=facts)
+
+def _call_llm_for_matrix(
+    facts: dict[str, Any],
+    *,
+    client: Any,
+    model: str,
+    require_llm: bool = False,
+    max_attempts: int = 2,
+) -> tuple[list[dict[str, Any]], str]:
+    """Send facts.json to a low-cost LLM and return (cells, source_label) with retry/fallback."""
+    expected_rows = _expected_object_routes(facts)
+    if not expected_rows:
+        raise InferenceError("No object-scoped routes found in facts.json.")
+
+    system_prompt = (
+        "You are an API authorization policy analyzer. "
+        "Given static route and model facts, decide the INTENDED authorization policy "
+        "(what SHOULD be allowed or denied in a secure application, not whether guards currently look weak). "
+        "Return STRICT JSON ONLY as {\"cells\": [...]}. "
+        "Generate exactly one cell for every (object, action) row and every role in [\"owner\", \"other\", \"admin\", \"anon\"]. "
+        "Each cell must have exact keys: object, action, route, method, role, intended (ALLOW or DENY), "
+        "reason (one short sentence), confidence (number between 0 and 1). "
+        "Apply standard least-privilege RBAC and object-ownership principles: "
+        "1) Unauthenticated (anon) requests should be DENY when authentication is required. "
+        "2) Routes operating on an instance of a user-owned resource (models with an ownership_field and path parameters) "
+        "should ALLOW owner and admin, and DENY other users. "
+        "3) Administrative, privilege-management, or moderation operations and admin-scoped endpoints "
+        "should ALLOW admin only and DENY owner, other, and anon."
+    )
+    user_payload = {
+        "roles": list(ROLES),
+        "models": facts.get("models", []),
+        "rows": expected_rows,
+    }
+
+    last_error: InferenceError | None = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            raw_cells = _request_llm_raw_cells(
+                client=client,
+                model=model,
+                system_prompt=system_prompt,
+                user_payload=user_payload,
+            )
+            try:
+                validated = validate_intended_matrix(raw_cells, facts=facts)
+                return validated, f"Inference: LLM ({model})"
+            except InferenceError as val_exc:
+                last_error = val_exc
+                is_missing = "missing cell" in str(val_exc)
+                if is_missing and not require_llm and attempt == max_attempts:
+                    backfilled = _backfill_missing_cells(
+                        raw_cells,
+                        facts=facts,
+                        expected_rows=expected_rows,
+                    )
+                    if backfilled is not None:
+                        print(f"Warning: {val_exc} Filling missing cells with heuristic fallback.")
+                        return (
+                            backfilled,
+                            f"Inference: LLM ({model}) with heuristic fallback for missing cells",
+                        )
+        except InferenceError as req_exc:
+            last_error = req_exc
+
+    assert last_error is not None
+    if require_llm:
+        raise last_error
+
+    print(f"Warning: {last_error}; falling back to heuristic rules.")
+    return infer_intended_matrix_heuristic(facts), "Inference: heuristic fallback"
 
 
 def infer_intended_matrix(
@@ -390,19 +559,32 @@ def infer_intended_matrix(
     resolved_base_url = base_url or _lookup_setting("SNITCH_LLM_BASE_URL", "OPENAI_BASE_URL", dotenv=dotenv)
 
     if client is not None:
-        cells = _call_llm_for_matrix(facts, client=client, model=resolved_model)
+        cells, source_label = _call_llm_for_matrix(
+            facts,
+            client=client,
+            model=resolved_model,
+            require_llm=require_llm,
+        )
     elif resolved_api_key:
         sdk_kwargs: dict[str, Any] = {"api_key": resolved_api_key}
         if resolved_base_url:
             sdk_kwargs["base_url"] = resolved_base_url
         llm_client = OpenAI(**sdk_kwargs)
-        cells = _call_llm_for_matrix(facts, client=llm_client, model=resolved_model)
+        cells, source_label = _call_llm_for_matrix(
+            facts,
+            client=llm_client,
+            model=resolved_model,
+            require_llm=require_llm,
+        )
     else:
         if require_llm:
             raise InferenceError(
                 "No LLM API key configured (set OPENAI_API_KEY or SNITCH_LLM_API_KEY, or pass client=...)."
             )
         cells = infer_intended_matrix_heuristic(facts)
+        source_label = "Inference: heuristic fallback"
+
+    print(source_label)
 
     if output_file:
         output_dir = os.path.dirname(output_file)
