@@ -1,36 +1,14 @@
 # Snitch
 
-Snitch finds broken authorization (BOLA and BFLA) in APIs. It plants a unique secret in each test user's data, then tries to read or change that data as a different user. A breach is only reported when the secret really leaks or the change really happens, so every red cell comes with a proof you can replay.
+Snitch checks an API for broken access control (BOLA and BFLA).
 
-Status: early development (concours MVP). See [Status and honest limits](#status-and-honest-limits).
+It creates two test users, gives each of them an invoice with a secret string like `MARKER-3fe49b`, and then tries to open one user's invoice while logged in as the other. If the secret shows up in the response, that is a real leak, and Snitch saves the request so you can repeat it.
 
-## How it works
+This is an early version made for a competition. The list of what does not work yet is at the end.
 
-```
-your API code ──► extractor ──► facts.json
-                                    │
-                       inference (LLM) ──► intended_matrix.json      (not built yet)
-                                    │
-running API ◄── provisioner: sign up userA + userB, plant MARKER secrets ──► seed.json
-     │
-     └──► engine: send each request as each role ──► oracle: BREACH / SAFE / UNKNOWN ──► results.json
-                                                                                            │
-                                                                     viewer: role × object matrix
-```
+## Setup
 
-| Stage | Folder | What it does |
-|---|---|---|
-| Extractor | [extractor/](extractor/) | Reads the FastAPI code with `ast` (never runs it) and lists routes, models, owner fields and guards in `facts.json`. |
-| Inference | [inference/](inference/) | Will ask an LLM who *should* be allowed to do what. Not built yet. |
-| Provisioner | [provisioner/](provisioner/) | Creates `userA` (owner) and `userB` (other) through the app's own `/signup` and `/login`, and plants an invoice with a unique `MARKER-xxxxxx` for each. |
-| Engine | [engine/](engine/) | Sends real HTTP requests as each role (`send()`), reads first and writes last. |
-| Oracle | [oracle/](oracle/) | Gives the verdict: secret in the response or a confirmed write means BREACH. |
-| Viewer | [viewer/](viewer/) | Static page that draws `results.json` as a red / green / grey matrix with the proof for each cell. |
-| Demo target | [target_app/](target_app/) | A small FastAPI app with one planted BOLA and one planted BFLA. Localhost only. |
-
-## Quick start
-
-Needs Python 3.10+.
+You need Python 3.10 or newer.
 
 ```bash
 python3 -m venv .venv
@@ -38,61 +16,76 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### 1. Start the demo target (terminal 1)
+## Run the demo
+
+You will need two terminal windows.
+
+**1. Start the demo app** (terminal 1). It has two security holes on purpose, so only run it on your own computer.
 
 ```bash
 uvicorn target_app.main:app --host 127.0.0.1 --port 8000
 ```
 
-### 2. Scan it (terminal 2)
+**2. Try the provisioner** (terminal 2). This step is optional, because the scan in step 3 runs it too. It is useful to see that test users can be created.
+
+```bash
+python -m provisioner --url http://127.0.0.1:8000 --admin-email admin@demo.local --admin-password admin-demo-pass
+```
+
+It prints the two new users, their invoices and secrets, and saves them to `output/seed.json`. Tokens are shortened in the printout and are never saved to a file.
+
+**3. Run the scan** (terminal 2).
 
 ```bash
 python cli.py run --repo . --url http://127.0.0.1:8000 --output output --admin-email admin@demo.local --admin-password admin-demo-pass
 ```
 
-Expected last line:
+The last line should be:
 
 ```
 Done: 5 cells checked, 1 breaches written to output/results.json
 ```
 
-The admin flags are optional. Without them, admin cells are shown as UNKNOWN instead of being skipped silently. The demo admin account exists only in the demo target.
+The admin email and password are only for the demo app. You can leave them out; the admin checks will then show as "unknown".
 
-### 3. Look at the matrix (terminal 2)
+**4. Open the results page** (terminal 2).
 
 ```bash
 python -m http.server 8080 --bind 127.0.0.1
 ```
 
-Open http://127.0.0.1:8080/viewer/ and click the red cell. It shows the curl command, the server response with the leaked `MARKER-…` highlighted, and the verdict details. Stop the server with Ctrl+C.
+Go to http://127.0.0.1:8080/viewer/. Red means a leak, green means safe, grey means unknown. Click the red square to see the request and the server's answer with the secret highlighted. Press Ctrl+C to stop the server.
 
-### 4. Fix and rescan
-
-Stop the target (Ctrl+C in terminal 1) and start the fixed version:
+**5. Fix the app and scan again.** Stop the demo app with Ctrl+C in terminal 1 and start the fixed version:
 
 ```bash
 FIXED=1 uvicorn target_app.main:app --host 127.0.0.1 --port 8000
 ```
 
-Run the same scan command again. Expected:
+Run the scan from step 3 again. Now it should say `0 breaches`, and after a page reload the red square is green.
 
-```
-Done: 5 cells checked, 0 breaches written to output/results.json
-```
+## What is in the repo
 
-Reload the viewer: the red cell is green now.
+- `cli.py` runs the whole scan.
+- `target_app/` is the demo app with the planted holes ([more](target_app/README.md)).
+- `extractor/` reads the app's code (without running it) and lists its routes in `facts.json`.
+- `provisioner/` creates the test users and plants the secrets.
+- `engine/` sends the requests. `send()` makes one request as a given user to a given object.
+- `oracle/` decides for each answer: leak, safe or unknown.
+- `viewer/` is the results page ([more](viewer/README.md)).
+- `contracts/` describes the JSON files that the parts pass to each other ([more](contracts/README.md)).
+- `demo/` has a saved scan result, so the results page can be shown without running a scan.
+- `tests/` has the tests. They do not need a running server.
+- `inference/` and `reporter/` are empty for now (see below).
+- `conftest.py` lets the tests import the project, and `requirements.txt` lists the packages.
 
-## Output files
+The scan writes three files to `output/` (Git ignores this folder):
 
-All scan output goes to `output/` (ignored by Git). Formats are defined in [contracts/README.md](contracts/README.md).
+- `facts.json`: routes found in the code
+- `seed.json`: which user owns which invoice and secret
+- `results.json`: the result for each check, with the request to repeat it
 
-| File | Contents |
-|---|---|
-| `facts.json` | Routes, models and guards found in the code. |
-| `seed.json` | Which test user owns which planted invoice and secret. No tokens or passwords. |
-| `results.json` | One verdict per tested cell, with the proof (`poc`) for breaches. |
-
-A saved example lives in [demo/results.frozen.json](demo/results.frozen.json). Open it in the viewer with http://127.0.0.1:8080/viewer/?src=../demo/results.frozen.json
+To open the saved demo result instead: http://127.0.0.1:8080/viewer/?src=../demo/results.frozen.json
 
 ## Tests
 
@@ -100,27 +93,16 @@ A saved example lives in [demo/results.frozen.json](demo/results.frozen.json). O
 python -m pytest
 ```
 
-The tests run the demo target in-process, so no server is needed.
+## What does not work yet
 
-## Status and honest limits
-
-Working today, checked live against the demo target:
-
-- Static route extraction for FastAPI apps.
-- Test users and planted secrets created through the app's own endpoints.
-- Real HTTP requests, a verdict per cell, and exactly one proven BREACH on the demo target (0 after `FIXED=1`).
-- The matrix viewer.
-
-Not done yet:
-
-- **Inference is not built.** The engine tests 5 fixed cells instead of a full matrix read from `intended_matrix.json`, so other cells show "not tested".
-- **No fix agent.** The `fix` field in the proof is empty or hand-written.
-- **FastAPI only**, and only routes declared on `app` itself. `APIRouter(prefix=...)` and `include_router(prefix=...)` are not resolved yet.
-- **Write checks are basic.** A DELETE counts as a confirmed change when the object is gone (404). Other kinds of state change are not verified yet.
+- The step that decides who should be allowed to do what (`inference/`) is not built. Because of that, the scan checks 5 fixed cases, and the rest of the table says "not tested".
+- There is no automatic fix suggestion yet (`reporter/`).
+- Only FastAPI apps are supported, and only routes added directly to `app`. Routes added through `APIRouter` with a prefix get the wrong path.
+- For changes like DELETE, Snitch only checks that the object is gone. Other kinds of changes are not checked yet.
 
 ## Safety
 
-- Run the demo target on `127.0.0.1` only. It is insecure on purpose.
-- Scan only apps you own or are allowed to test.
-- Tokens and passwords stay in memory. Output files use `<token>` placeholders.
-- The viewer escapes everything that comes from the scanned app.
+- Run the demo app only on `127.0.0.1`.
+- Only scan apps that you own or have permission to test.
+- Real tokens and passwords are never written to files.
+- The results page shows server answers as plain text, so a malicious answer cannot run code in your browser.
