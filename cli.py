@@ -8,7 +8,7 @@ ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from engine.core import run_hardcoded_engine
+from engine.core import run_engine
 from extractor.parser import extract_from_repo
 from provisioner.core import ProvisionError
 
@@ -62,7 +62,7 @@ def main() -> None:
 
         extract_from_repo(args.repo, output_file=facts_path)
         try:
-            results = run_hardcoded_engine(
+            results = run_engine(
                 output_file=results_path,
                 base_url=args.url,
                 admin_email=args.admin_email,

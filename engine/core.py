@@ -234,7 +234,7 @@ def evaluate_cell(
     response_body: str,
     secret: str,
     curl_cmd: str = "",
-    object_changed: bool = True,
+    object_changed: bool | None = True,
 ) -> dict[str, Any]:
     """Evaluate a single HTTP response via the oracle and return a results.json entry."""
     method = cell["method"].upper()
@@ -299,7 +299,7 @@ def _open_target_session(
     )
 
 
-def run_hardcoded_engine(
+def run_engine(
     output_file: str = "output/results.json",
     base_url: str = "http://localhost:8000",
     client: httpx.Client | None = None,
@@ -333,7 +333,6 @@ def run_hardcoded_engine(
         output_dir = os.path.dirname(output_file)
         seed_path = os.path.join(output_dir, "seed.json") if output_dir else "seed.json"
         write_seed_json(session, seed_path)
-        invoice = session.objects["Invoice"]
 
         cells = _load_cells_for_run(
             output_file=output_file,
@@ -351,14 +350,16 @@ def run_hardcoded_engine(
             cell = {k: v for k, v in entry.items() if k != "_index"}
             role = cell["role"]
             method = cell["method"].upper()
-            target_obj = session.objects.get(cell["object"]) or invoice
-            resolved_path = _resolve_path(cell["route"], object_id=target_obj.id)
+            target_obj = session.objects.get(cell["object"])
 
-            if not session.has_role(role):
+            if target_obj is None or not session.has_role(role):
                 resp = {"status": None, "body": ""}
-                object_changed = False
+                object_changed: bool | None = False
                 curl_cmd = ""
+                cell_secret = ""
             else:
+                cell_secret = target_obj.secret
+                resolved_path = _resolve_path(cell["route"], object_id=target_obj.id)
                 user_or_token = None if role == "anon" else session.accounts.get(role)
                 resp = send(
                     token=user_or_token,
@@ -370,15 +371,18 @@ def run_hardcoded_engine(
                 )
                 object_changed = False
                 if is_write_method(method) and resp["status"] in (200, 201, 204):
-                    verify_resp = send(
-                        token=session.accounts.get("owner"),
-                        method="GET",
-                        path=cell["route"],
-                        object_id=target_obj,
-                        base_url=normalized_url,
-                        client=active_client,
-                    )
-                    object_changed = verify_resp["status"] == 404
+                    if method == "DELETE":
+                        verify_resp = send(
+                            token=session.accounts.get("owner"),
+                            method="GET",
+                            path=cell["route"],
+                            object_id=target_obj,
+                            base_url=normalized_url,
+                            client=active_client,
+                        )
+                        object_changed = verify_resp["status"] == 404
+                    else:
+                        object_changed = None
                 auth_flag = (
                     f" -H 'Authorization: Bearer <{role}_token>'"
                     if user_or_token is not None
@@ -390,7 +394,7 @@ def run_hardcoded_engine(
                 cell=cell,
                 http_status=resp["status"],
                 response_body=resp["body"],
-                secret=target_obj.secret,
+                secret=cell_secret,
                 curl_cmd=curl_cmd,
                 object_changed=object_changed,
             )
@@ -415,9 +419,9 @@ def run_hardcoded_engine(
     return results
 
 
-run_engine = run_hardcoded_engine
-run_herdcoded_engine = run_hardcoded_engine
+run_hardcoded_engine = run_engine
+run_herdcoded_engine = run_engine
 
 
 if __name__ == "__main__":
-    run_hardcoded_engine()
+    run_engine()
