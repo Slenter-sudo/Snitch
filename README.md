@@ -13,13 +13,21 @@ pip install -r requirements.txt
 
 ## Usage
 
-Run the authorization check CLI:
+1. Start the demo target app:
 
 ```bash
-python cli.py run --repo . --url http://localhost:8000 --output output
+uvicorn target_app.main:app --host 127.0.0.1 --port 8000
 ```
 
-> Note: The `engine` currently runs on hardcoded demo data (`--url` is only used to format PoC curl commands and does not yet perform live HTTP requests against the target server).
+2. Run the authorization check CLI:
+
+```bash
+python cli.py run --repo . --url http://127.0.0.1:8000 --output output
+```
+
+Optionally pass `--admin-email` and `--admin-password` to test admin-only cells (for example `--admin-email admin@demo.local --admin-password admin-demo-pass` on the demo target).
+
+Snitch extracts routes statically into `output/facts.json`, provisions test users (`userA`/`userB`) with planted secrets (`output/seed.json`), sends live HTTP requests through the execution helper `engine.core.send`, evaluates responses via `oracle.verdict`, and saves verdicts to `output/results.json`.
 
 Run tests:
 

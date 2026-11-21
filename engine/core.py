@@ -1,13 +1,61 @@
 import json
 import os
+import re
 import sys
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
+
+import httpx
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from oracle.verdict import get_verdict
+from oracle.verdict import verdict
+from provisioner.core import ProvisionError, provision, write_cells_last, write_seed_json
 
 WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+HARDCODED_INVOICE_CELLS = [
+    {
+        "object": "Invoice",
+        "action": "read",
+        "route": "/invoices/{id}",
+        "method": "GET",
+        "role": "owner",
+        "intended": "ALLOW",
+    },
+    {
+        "object": "Invoice",
+        "action": "read",
+        "route": "/invoices/{id}",
+        "method": "GET",
+        "role": "other",
+        "intended": "DENY",
+    },
+    {
+        "object": "Invoice",
+        "action": "read",
+        "route": "/invoices/{id}",
+        "method": "GET",
+        "role": "anon",
+        "intended": "DENY",
+    },
+    {
+        "object": "Invoice",
+        "action": "delete",
+        "route": "/invoices/{id}",
+        "method": "DELETE",
+        "role": "other",
+        "intended": "DENY",
+    },
+    {
+        "object": "Invoice",
+        "action": "delete",
+        "route": "/invoices/{id}",
+        "method": "DELETE",
+        "role": "admin",
+        "intended": "ALLOW",
+    },
+]
 
 
 def is_write_method(method: str) -> bool:
@@ -25,24 +73,96 @@ def _normalize_base_url(base_url: str) -> str:
     return url
 
 
+def _candidate_urls(normalized_url: str) -> list[str]:
+    """Return URLs to try for HTTP connections (trying 127.0.0.1 if localhost fails on IPv6)."""
+    parts = urlsplit(normalized_url)
+    if parts.hostname != "localhost":
+        return [normalized_url]
+    netloc = f"127.0.0.1:{parts.port}" if parts.port else "127.0.0.1"
+    ipv4_url = urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    return [normalized_url, ipv4_url] if ipv4_url != normalized_url else [normalized_url]
+
+
+def _extract_auth_headers(token_or_user: Any) -> dict[str, str]:
+    """Build Authorization header from a raw token, 'Bearer ...' string, Account, or None."""
+    if token_or_user is None:
+        return {}
+    raw = getattr(token_or_user, "token", token_or_user)
+    if not isinstance(raw, str):
+        return {}
+    cleaned = raw.strip()
+    if not cleaned:
+        return {}
+    if cleaned.lower().startswith("bearer "):
+        return {"Authorization": cleaned}
+    return {"Authorization": f"Bearer {cleaned}"}
+
+
+def _resolve_path(path: str, object_id: Any = None) -> str:
+    """Substitute route template placeholders like '{id}' using object_id or PlantedObject.id."""
+    resolved = path
+    if object_id is not None:
+        raw_id = getattr(object_id, "id", object_id)
+        resolved = re.sub(r"\{[^{}]+\}", str(raw_id), resolved)
+    return resolved if resolved.startswith("/") else f"/{resolved}"
+
+
+def send(
+    token: Any,
+    method: str,
+    path: str,
+    *,
+    object_id: Any = None,
+    base_url: str = "http://localhost:8000",
+    client: httpx.Client | None = None,
+    json: Any = None,
+) -> dict[str, Any]:
+    """Send an HTTP request as user X to object Y and return {'status': int | None, 'body': str}."""
+    headers = _extract_auth_headers(token)
+    target_path = _resolve_path(path, object_id=object_id)
+    req_kwargs: dict[str, Any] = {"headers": headers}
+    if json is not None:
+        req_kwargs["json"] = json
+
+    if client is not None:
+        try:
+            response = client.request(method.upper(), target_path, **req_kwargs)
+            return {"status": response.status_code, "body": response.text}
+        except httpx.HTTPError:
+            return {"status": None, "body": ""}
+
+    normalized_url = _normalize_base_url(base_url)
+    for candidate_url in _candidate_urls(normalized_url):
+        try:
+            with httpx.Client(base_url=candidate_url, timeout=10) as owned_client:
+                response = owned_client.request(method.upper(), target_path, **req_kwargs)
+            return {"status": response.status_code, "body": response.text}
+        except httpx.ConnectError:
+            continue
+        except httpx.HTTPError:
+            return {"status": None, "body": ""}
+    return {"status": None, "body": ""}
+
+
 def evaluate_cell(
     cell: dict[str, Any],
     http_status: int | None,
     response_body: str,
     secret: str,
     curl_cmd: str = "",
+    object_changed: bool = True,
 ) -> dict[str, Any]:
-    """Evaluate a single matrix cell via the oracle and return a results.json entry."""
+    """Evaluate a single HTTP response via the oracle and return a results.json entry."""
     method = cell["method"].upper()
     intended = cell["intended"].upper()
     is_write = is_write_method(method)
 
-    status = get_verdict(
-        status_code=http_status,
-        response_body=response_body,
+    status = verdict(
+        response={"status": http_status, "body": response_body},
         secret=secret,
-        is_write=is_write,
+        write=is_write,
         intended=intended,
+        object_changed=object_changed,
     )
     secret_found = bool(secret and response_body and secret in response_body)
     breach = status == "BREACH"
@@ -67,101 +187,128 @@ def evaluate_cell(
     }
 
 
+def _open_target_session(
+    normalized_url: str,
+    admin_email: str | None = None,
+    admin_password: str | None = None,
+) -> tuple[httpx.Client, Any]:
+    """Connect to the running target HTTP server (trying 127.0.0.1 for localhost) or fail loudly."""
+    for candidate_url in _candidate_urls(normalized_url):
+        network_client = httpx.Client(base_url=candidate_url, timeout=10)
+        try:
+            session = provision(
+                network_client,
+                admin_email=admin_email,
+                admin_password=admin_password,
+            )
+            return network_client, session
+        except httpx.ConnectError:
+            network_client.close()
+        except Exception:
+            network_client.close()
+            raise
+
+    port = urlsplit(normalized_url).port or 8000
+    raise ProvisionError(
+        f"Target not reachable at {normalized_url}, start it with: "
+        f"uvicorn target_app.main:app --host 127.0.0.1 --port {port}"
+    )
+
+
 def run_hardcoded_engine(
     output_file: str = "output/results.json",
     base_url: str = "http://localhost:8000",
+    client: httpx.Client | None = None,
+    admin_email: str | None = None,
+    admin_password: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Run the hardcoded demo cases through the oracle and write results.json."""
+    """Provision users + secret, send live HTTP requests via send(), evaluate via oracle, and write results.json."""
     print("Initialization of core")
     normalized_url = _normalize_base_url(base_url)
-    planted_secret = "MARKER-a1b2"
-    secret_payload = f'{{"id":1,"owner_id":1,"note":"{planted_secret}"}}'
 
-    cases = [
-        {
-            "cell": {
-                "object": "Invoice",
-                "action": "read",
-                "route": "/invoices/{id}",
-                "method": "GET",
-                "role": "owner",
-                "intended": "ALLOW",
-            },
-            "http_status": 200,
-            "response_body": secret_payload,
-            "curl_cmd": "",
-        },
-        {
-            "cell": {
-                "object": "Invoice",
-                "action": "read",
-                "route": "/invoices/{id}",
-                "method": "GET",
-                "role": "other",
-                "intended": "DENY",
-            },
-            "http_status": 200,
-            "response_body": secret_payload,
-            "curl_cmd": (
-                f"curl -X GET {normalized_url}/invoices/1 "
-                "-H 'Authorization: Bearer <other_token>'"
-            ),
-        },
-        {
-            "cell": {
-                "object": "Invoice",
-                "action": "read",
-                "route": "/invoices/{id}",
-                "method": "GET",
-                "role": "anon",
-                "intended": "DENY",
-            },
-            "http_status": 401,
-            "response_body": '{"detail":"Not authenticated"}',
-            "curl_cmd": "",
-        },
-        {
-            "cell": {
-                "object": "Invoice",
-                "action": "delete",
-                "route": "/invoices/{id}",
-                "method": "DELETE",
-                "role": "admin",
-                "intended": "ALLOW",
-            },
-            "http_status": None,
-            "response_body": "",
-            "curl_cmd": "",
-        },
-        {
-            "cell": {
-                "object": "User",
-                "action": "update_role",
-                "route": "/users/{user_id}/role",
-                "method": "PUT",
-                "role": "other",
-                "intended": "DENY",
-            },
-            "http_status": 200,
-            "response_body": '{"id":2,"role":"admin"}',
-            "curl_cmd": (
-                f"curl -X PUT {normalized_url}/users/2/role "
-                "-H 'Authorization: Bearer <other_token>' "
-                '-d \'{"role":"admin"}\''
-            ),
-        },
-    ]
+    owned_client: httpx.Client | None = None
+    active_client = client
 
-    results = [
-        evaluate_cell(
-            cell=case["cell"],
-            http_status=case["http_status"],
-            response_body=case["response_body"],
-            secret=planted_secret,
-            curl_cmd=case["curl_cmd"],
-        )
-        for case in cases
-    ]
+    try:
+        if active_client is None:
+            owned_client, session = _open_target_session(
+                normalized_url,
+                admin_email=admin_email,
+                admin_password=admin_password,
+            )
+            active_client = owned_client
+        else:
+            session = provision(
+                active_client,
+                admin_email=admin_email,
+                admin_password=admin_password,
+            )
+
+        output_dir = os.path.dirname(output_file)
+        seed_path = os.path.join(output_dir, "seed.json") if output_dir else "seed.json"
+        write_seed_json(session, seed_path)
+        invoice = session.objects["Invoice"]
+
+        indexed_cells = [
+            {"_index": idx, **cell} for idx, cell in enumerate(HARDCODED_INVOICE_CELLS)
+        ]
+        ordered_cells = write_cells_last(indexed_cells)
+
+        ordered_results: list[tuple[int, dict[str, Any]]] = []
+        for entry in ordered_cells:
+            idx = entry["_index"]
+            cell = {k: v for k, v in entry.items() if k != "_index"}
+            role = cell["role"]
+            method = cell["method"].upper()
+            resolved_path = _resolve_path(cell["route"], object_id=invoice.id)
+
+            if not session.has_role(role):
+                resp = {"status": None, "body": ""}
+                object_changed = False
+                curl_cmd = ""
+            else:
+                user_or_token = None if role == "anon" else session.accounts.get(role)
+                resp = send(
+                    token=user_or_token,
+                    method=method,
+                    path=cell["route"],
+                    object_id=invoice,
+                    base_url=normalized_url,
+                    client=active_client,
+                )
+                object_changed = False
+                if is_write_method(method) and resp["status"] in (200, 201, 204):
+                    verify_resp = send(
+                        token=session.accounts.get("owner"),
+                        method="GET",
+                        path=cell["route"],
+                        object_id=invoice,
+                        base_url=normalized_url,
+                        client=active_client,
+                    )
+                    object_changed = verify_resp["status"] == 404
+                auth_flag = (
+                    f" -H 'Authorization: Bearer <{role}_token>'"
+                    if user_or_token is not None
+                    else ""
+                )
+                curl_cmd = f"curl -X {method} {normalized_url}{resolved_path}{auth_flag}"
+
+            result = evaluate_cell(
+                cell=cell,
+                http_status=resp["status"],
+                response_body=resp["body"],
+                secret=invoice.secret,
+                curl_cmd=curl_cmd,
+                object_changed=object_changed,
+            )
+            ordered_results.append((idx, result))
+
+        ordered_results.sort(key=lambda item: item[0])
+        results = [item[1] for item in ordered_results]
+    finally:
+        if owned_client is not None:
+            owned_client.close()
 
     output_dir = os.path.dirname(output_file)
     if output_dir:

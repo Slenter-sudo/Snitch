@@ -28,8 +28,8 @@
         "secret_found": true,
         "breach": true,
         "poc": {
-            "curl": "curl -X GET http://localhost:8000/invoices/1 -H 'Authorization: Bearer <other_token>'",
-            "response": "{\"id\":1,\"owner_id\":1,\"note\":\"MARKER-a1b2\"}",
+            "curl": "curl -X GET http://127.0.0.1:8000/invoices/1 -H 'Authorization: Bearer <other_token>'",
+            "response": "{\"id\":1,\"owner_id\":2,\"amount\":100.0,\"note\":\"MARKER-e3989c\"}",
             "fix": ""
         }
     },
@@ -55,10 +55,10 @@
         "action": "delete",
         "route": "/invoices/{id}",
         "method": "DELETE",
-        "role": "admin",
-        "intended": "ALLOW",
-        "status": "UNKNOWN",
-        "http_status": null,
+        "role": "other",
+        "intended": "DENY",
+        "status": "SAFE",
+        "http_status": 403,
         "secret_found": false,
         "breach": false,
         "poc": {
@@ -68,19 +68,19 @@
         }
     },
     {
-        "object": "User",
-        "action": "update_role",
-        "route": "/users/{user_id}/role",
-        "method": "PUT",
-        "role": "other",
-        "intended": "DENY",
-        "status": "BREACH",
-        "http_status": 200,
+        "object": "Invoice",
+        "action": "delete",
+        "route": "/invoices/{id}",
+        "method": "DELETE",
+        "role": "admin",
+        "intended": "ALLOW",
+        "status": "UNKNOWN",
+        "http_status": null,
         "secret_found": false,
-        "breach": true,
+        "breach": false,
         "poc": {
-            "curl": "curl -X PUT http://localhost:8000/users/2/role -H 'Authorization: Bearer <other_token>' -d '{\"role\":\"admin\"}'",
-            "response": "{\"id\":2,\"role\":\"admin\"}",
+            "curl": "",
+            "response": "",
             "fix": ""
         }
     }
