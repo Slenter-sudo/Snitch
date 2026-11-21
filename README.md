@@ -10,11 +10,25 @@ This is an early version made for a competition. The list of what does not work 
 
 You need Python 3.10 or newer.
 
+macOS / Linux:
+
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 ```
+
+Windows (PowerShell):
+
+```powershell
+py -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+```
+
+If PowerShell says running scripts is disabled, run `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` first. It only applies to that window.
+
+Activate the environment in every new terminal window before running the commands below. All other commands are the same on every system.
 
 ## Run the demo
 
@@ -58,9 +72,19 @@ Go to http://127.0.0.1:8080/viewer/. Red means a leak, green means safe, grey me
 
 **5. Fix the app and scan again.** Stop the demo app with Ctrl+C in terminal 1 and start the fixed version:
 
+macOS / Linux:
+
 ```bash
 FIXED=1 uvicorn target_app.main:app --host 127.0.0.1 --port 8000
 ```
+
+Windows (PowerShell):
+
+```powershell
+$env:FIXED="1"; uvicorn target_app.main:app --host 127.0.0.1 --port 8000
+```
+
+On Windows this setting stays on in that window. To go back to the vulnerable version, run `Remove-Item Env:FIXED` before starting the app again.
 
 Run the scan from step 3 again. Now it should say `0 breaches`, and after a page reload the red square is green.
 
