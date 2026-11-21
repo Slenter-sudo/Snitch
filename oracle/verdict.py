@@ -7,7 +7,7 @@ def get_verdict(
     secret: str,
     is_write: bool = False,
     intended: str = "DENY",
-    object_changed: bool = True,
+    object_changed: bool | None = True,
 ) -> str:
     """Evaluate a single HTTP response and return BREACH, SAFE, or UNKNOWN."""
     if status_code is None:
@@ -27,8 +27,11 @@ def get_verdict(
     if status_code < 100 or 500 <= status_code < 600:
         return "UNKNOWN"
 
-    if is_write and status_code in (200, 201, 204) and object_changed:
-        return "BREACH"
+    if is_write and status_code in (200, 201, 204):
+        if object_changed is None:
+            return "UNKNOWN"
+        if object_changed:
+            return "BREACH"
 
     return "SAFE"
 
@@ -38,7 +41,7 @@ def verdict(
     secret: str,
     write: bool = False,
     intended: str = "DENY",
-    object_changed: bool = True,
+    object_changed: bool | None = True,
 ) -> str:
     """Adapter for execution-helper response dicts ({'status': ..., 'body': ...})."""
     if response is None:

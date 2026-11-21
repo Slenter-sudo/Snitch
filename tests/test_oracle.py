@@ -5,11 +5,19 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import httpx
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
-from engine.core import evaluate_cell, is_write_method, run_hardcoded_engine, send
+from engine.core import (
+    build_cells_from_facts,
+    evaluate_cell,
+    is_write_method,
+    run_engine,
+    run_hardcoded_engine,
+    send,
+)
 from extractor.parser import extract_from_repo, extract_routes_to_facts
 from oracle.verdict import get_verdict, verdict
 from provisioner.core import ProvisionError, provision
@@ -678,6 +686,134 @@ def test_run_hardcoded_engine_unreachable_url_raises_error() -> None:
             assert "Target not reachable at http://127.0.0.1:59999" in str(exc)
             assert "--port 59999" in str(exc)
         assert raised is True
+
+
+def test_build_cells_from_facts_builds_routes_from_facts_json() -> None:
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    example_facts = os.path.join(repo_root, "contracts", "facts.example.json")
+    cells = build_cells_from_facts(example_facts)
+    assert [(c["object"], c["method"], c["role"], c["intended"]) for c in cells] == [
+        ("Invoice", "GET", "owner", "ALLOW"),
+        ("Invoice", "GET", "other", "DENY"),
+        ("Invoice", "GET", "anon", "DENY"),
+        ("Invoice", "DELETE", "other", "DENY"),
+        ("Invoice", "DELETE", "admin", "ALLOW"),
+    ]
+
+    custom_facts = {
+        "models": [
+            {"name": "Document", "fields": ["id", "owner_id", "body"], "ownership_field": "owner_id"}
+        ],
+        "routes": [
+            {
+                "route": "/documents/{doc_id}",
+                "method": "GET",
+                "object": "Document",
+                "path_params": ["doc_id"],
+                "requires_auth": True,
+                "ownership_field": None,
+            },
+            {
+                "route": "/documents/{doc_id}",
+                "method": "PUT",
+                "object": "Document",
+                "path_params": ["doc_id"],
+                "requires_auth": True,
+                "ownership_field": "owner_id",
+            },
+            {
+                "route": "/documents/{doc_id}",
+                "method": "DELETE",
+                "object": "Document",
+                "path_params": ["doc_id"],
+                "requires_auth": True,
+                "ownership_field": "owner_id",
+            },
+        ],
+    }
+    doc_cells = build_cells_from_facts(custom_facts)
+    assert all(c["object"] == "Document" and c["route"] == "/documents/{doc_id}" for c in doc_cells)
+    assert [(c["method"], c["role"], c["intended"]) for c in doc_cells] == [
+        ("GET", "owner", "ALLOW"),
+        ("GET", "other", "DENY"),
+        ("GET", "anon", "DENY"),
+        ("PUT", "other", "DENY"),
+        ("PUT", "admin", "ALLOW"),
+        ("DELETE", "other", "DENY"),
+        ("DELETE", "admin", "ALLOW"),
+    ]
+
+
+def test_run_engine_marks_put_200_and_unprovisioned_objects_as_unknown() -> None:
+    user_seq = 0
+    inv_seq = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal user_seq, inv_seq
+        path = request.url.path
+        method = request.method.upper()
+        if path.startswith("/posts/"):
+            raise AssertionError(f"Unprovisioned object route should not be requested: {path}")
+        if method == "POST" and path == "/signup":
+            user_seq += 1
+            return httpx.Response(200, json={"id": user_seq})
+        if method == "POST" and path == "/login":
+            return httpx.Response(200, json={"token": "tok"})
+        if method == "POST" and path == "/invoices":
+            inv_seq += 1
+            body = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(200, json={"id": inv_seq, "note": body.get("note", "")})
+        if method == "PUT" and path == "/invoices/1":
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    custom_facts = {
+        "models": [
+            {"name": "Invoice", "fields": ["id", "owner_id", "note"], "ownership_field": "owner_id"},
+            {"name": "Post", "fields": ["id", "owner_id", "title"], "ownership_field": "owner_id"},
+        ],
+        "routes": [
+            {
+                "route": "/invoices/{id}",
+                "method": "PUT",
+                "object": "Invoice",
+                "path_params": ["id"],
+                "requires_auth": True,
+                "ownership_field": "owner_id",
+            },
+            {
+                "route": "/posts/{id}",
+                "method": "GET",
+                "object": "Post",
+                "path_params": ["id"],
+                "requires_auth": True,
+                "ownership_field": "owner_id",
+            },
+        ],
+    }
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        results_file = os.path.join(tmp_dir, "results.json")
+        with httpx.Client(base_url="http://127.0.0.1:8000", transport=httpx.MockTransport(handler)) as client:
+            results = run_engine(
+                output_file=results_file,
+                base_url="http://127.0.0.1:8000",
+                client=client,
+                facts=custom_facts,
+            )
+
+    put_other = next(r for r in results if r["object"] == "Invoice" and r["role"] == "other")
+    assert put_other["status"] == "UNKNOWN"
+    assert put_other["http_status"] == 200
+    assert put_other["breach"] is False
+
+    post_cells = [r for r in results if r["object"] == "Post"]
+    assert len(post_cells) == 3
+    for cell in post_cells:
+        assert cell["status"] == "UNKNOWN"
+        assert cell["http_status"] is None
+        assert cell["secret_found"] is False
+        assert cell["breach"] is False
 
 
 if __name__ == "__main__":
