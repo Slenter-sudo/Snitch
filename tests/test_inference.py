@@ -7,12 +7,17 @@ import pytest
 from extractor.parser import extract_from_repo
 from inference import (
     DEFAULT_MODEL,
+    LOW_CONFIDENCE_THRESHOLD,
     ROLES,
+    VERIFY_TAG,
     InferenceError,
     derive_action_name,
+    get_low_confidence_cells,
     infer_intended_matrix,
     infer_intended_matrix_heuristic,
+    is_low_confidence,
 )
+from inference.agent import _expected_object_routes
 
 ROOT = Path(__file__).resolve().parent.parent
 CONTRACT_EXAMPLE = ROOT / "contracts" / "intended_matrix.example.json"
@@ -258,3 +263,101 @@ def test_inference_rejects_non_json_or_invalid_contract_when_required(
     monkeypatch.delenv("SNITCH_LLM_API_KEY", raising=False)
     with pytest.raises(InferenceError, match="No LLM API key configured"):
         infer_intended_matrix(facts, output_file=None, require_llm=True)
+
+
+def test_inference_handles_ownership_through_parent() -> None:
+    facts = {
+        "models": [
+            {"name": "Project", "fields": ["id", "owner_id", "title"], "ownership_field": "owner_id"},
+            {"name": "Report", "fields": ["id", "project_id", "summary"], "ownership_field": None},
+            {"name": "Note", "fields": ["id", "body"], "ownership_field": None},
+        ],
+        "routes": [
+            {
+                "route": "/reports/{id}",
+                "method": "GET",
+                "object": "Report",
+                "path_params": ["id"],
+                "requires_auth": True,
+                "guards": ["get_current_user"],
+                "ownership_field": None,
+            },
+            {
+                "route": "/reports/{id}",
+                "method": "DELETE",
+                "object": "Report",
+                "path_params": ["id"],
+                "requires_auth": True,
+                "guards": ["get_current_user"],
+                "ownership_field": None,
+            },
+            {
+                "route": "/projects/{project_id}/notes/{id}",
+                "method": "GET",
+                "object": "Note",
+                "path_params": ["project_id", "id"],
+                "requires_auth": True,
+                "guards": ["get_current_user"],
+                "ownership_field": None,
+            },
+        ],
+    }
+
+    expected_rows = _expected_object_routes(facts)
+    for row in expected_rows:
+        assert row["ownership_field"] == "project_id"
+        assert row["ownership_parent"] == "Project.owner_id via project_id"
+
+    cells = infer_intended_matrix_heuristic(facts)
+    by_key = {(c["object"], c["action"], c["role"]): c for c in cells}
+
+    for obj, action in (("Report", "read"), ("Report", "delete"), ("Note", "read")):
+        assert by_key[(obj, action, "owner")]["intended"] == "ALLOW"
+        assert by_key[(obj, action, "other")]["intended"] == "DENY"
+        assert by_key[(obj, action, "anon")]["intended"] == "DENY"
+        assert by_key[(obj, action, "admin")]["intended"] == "ALLOW"
+        assert "Project.owner_id" in by_key[(obj, action, "other")]["reason"]
+
+
+def test_inference_flags_low_confidence_cells_with_verify_tag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("SNITCH_LLM_API_KEY", raising=False)
+
+    facts = extract_from_repo(str(ROOT), output_file=str(tmp_path / "facts.json"))
+    cells = infer_intended_matrix(facts, output_file=None)
+    out = capsys.readouterr().out
+
+    low_conf = get_low_confidence_cells(cells)
+    assert len(low_conf) == 1
+    assert low_conf[0]["object"] == "Invoice"
+    assert low_conf[0]["action"] == "delete"
+    assert low_conf[0]["role"] == "admin"
+    assert low_conf[0]["intended"] == "ALLOW"
+    assert low_conf[0]["confidence"] < LOW_CONFIDENCE_THRESHOLD
+    assert VERIFY_TAG in low_conf[0]["reason"]
+    assert "Flagged 1 low-confidence cell(s)" in out
+
+    # LLM response with confidence < 0.7 also keeps intended value and gets tagged with [verify].
+    llm_cells = json.loads(json.dumps(cells))
+    for c in llm_cells:
+        if (c["object"], c["action"], c["role"]) == ("Invoice", "read", "admin"):
+            c["confidence"] = 0.6
+            c["reason"] = "Uncertain whether admin may view user invoices."
+    fake_client = _FakeLLMClient(json.dumps({"cells": llm_cells}))
+
+    parsed = infer_intended_matrix(facts, output_file=None, client=fake_client)
+    sys_msg = fake_client.completions.last_kwargs["messages"][0]["content"]
+    assert "0.7" in sys_msg and "verify" in sys_msg.lower()
+    assert "ownership_parent" in sys_msg
+
+    admin_read = next(
+        c for c in parsed if (c["object"], c["action"], c["role"]) == ("Invoice", "read", "admin")
+    )
+    assert admin_read["intended"] == "ALLOW"
+    assert is_low_confidence(admin_read)
+    assert admin_read["reason"] == f"{VERIFY_TAG} Uncertain whether admin may view user invoices."
+    assert len(get_low_confidence_cells(parsed)) == 2
