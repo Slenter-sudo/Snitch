@@ -1,0 +1,260 @@
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from extractor.parser import extract_from_repo
+from inference import (
+    DEFAULT_MODEL,
+    ROLES,
+    InferenceError,
+    derive_action_name,
+    infer_intended_matrix,
+    infer_intended_matrix_heuristic,
+)
+
+ROOT = Path(__file__).resolve().parent.parent
+CONTRACT_EXAMPLE = ROOT / "contracts" / "intended_matrix.example.json"
+
+
+class _FakeCompletions:
+    def __init__(self, responses: str | list[str]) -> None:
+        self._responses = [responses] if isinstance(responses, str) else list(responses)
+        self.calls: list[dict] = []
+
+    @property
+    def last_kwargs(self) -> dict | None:
+        return self.calls[-1] if self.calls else None
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        idx = min(len(self.calls) - 1, len(self._responses) - 1)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=self._responses[idx]))]
+        )
+
+
+class _FakeLLMClient:
+    def __init__(self, responses: str | list[str]) -> None:
+        self.completions = _FakeCompletions(responses)
+        self.chat = SimpleNamespace(completions=self.completions)
+
+
+def test_inference_output_matches_contract_and_marks_bola_and_bfla_as_deny(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("SNITCH_LLM_API_KEY", raising=False)
+
+    facts_path = tmp_path / "facts.json"
+    matrix_path = tmp_path / "intended_matrix.json"
+    extract_from_repo(str(ROOT), output_file=str(facts_path))
+
+    cells = infer_intended_matrix(str(facts_path), output_file=str(matrix_path))
+    captured = capsys.readouterr().out
+    assert "Inference: heuristic fallback" in captured
+
+    assert matrix_path.is_file()
+    written = json.loads(matrix_path.read_text(encoding="utf-8"))
+    assert written == cells
+
+    contract_keys = set(json.loads(CONTRACT_EXAMPLE.read_text(encoding="utf-8"))[0].keys())
+    for cell in written:
+        assert set(cell.keys()) == contract_keys
+        assert cell["role"] in ROLES
+        assert cell["intended"] in {"ALLOW", "DENY"}
+        assert isinstance(cell["reason"], str) and cell["reason"].strip()
+        assert 0.0 <= cell["confidence"] <= 1.0
+
+    # 5 object routes in demo app x 4 roles = 20 cells, full grid with no gaps.
+    rows = {(c["object"], c["action"]) for c in written}
+    assert len(rows) == 5
+    assert len(written) == 5 * len(ROLES)
+
+    by_key = {(c["object"], c["action"], c["role"]): c for c in written}
+
+    # Demo BOLA expectation: reading another user's invoice is DENY (owner is ALLOW).
+    assert by_key[("Invoice", "read", "owner")]["intended"] == "ALLOW"
+    assert by_key[("Invoice", "read", "other")]["intended"] == "DENY"
+    assert by_key[("Invoice", "read", "anon")]["intended"] == "DENY"
+
+    # Demo BFLA expectation: changing roles is DENY for everyone except admin.
+    assert by_key[("User", "update_role", "owner")]["intended"] == "DENY"
+    assert by_key[("User", "update_role", "other")]["intended"] == "DENY"
+    assert by_key[("User", "update_role", "anon")]["intended"] == "DENY"
+    assert by_key[("User", "update_role", "admin")]["intended"] == "ALLOW"
+
+    # Admin listing route: admin ALLOW, everyone else DENY.
+    assert by_key[("User", "list", "owner")]["intended"] == "DENY"
+    assert by_key[("User", "list", "other")]["intended"] == "DENY"
+    assert by_key[("User", "list", "anon")]["intended"] == "DENY"
+    assert by_key[("User", "list", "admin")]["intended"] == "ALLOW"
+
+
+def test_inference_disambiguates_duplicate_actions_and_sub_resources() -> None:
+    assert derive_action_name({"method": "GET", "route": "/invoices/{id}", "path_params": ["id"]}) == "read"
+    assert (
+        derive_action_name({"method": "GET", "route": "/invoices/{id}/pdf", "path_params": ["id"]})
+        == "read_pdf"
+    )
+
+    facts = {
+        "models": [
+            {"name": "Invoice", "fields": ["id", "owner_id", "note"], "ownership_field": "owner_id"},
+            {"name": "User", "fields": ["id", "email", "role"], "ownership_field": None},
+        ],
+        "routes": [
+            {"route": "/invoices/{id}", "method": "GET", "object": "Invoice", "path_params": ["id"], "requires_auth": True, "guards": ["get_current_user"], "ownership_field": "owner_id"},
+            {"route": "/invoices/{id}/pdf", "method": "GET", "object": "Invoice", "path_params": ["id"], "requires_auth": True, "guards": ["get_current_user"], "ownership_field": "owner_id"},
+            {"route": "/invoices/{id}", "method": "PUT", "object": "Invoice", "path_params": ["id"], "requires_auth": True, "guards": ["get_current_user"], "ownership_field": "owner_id"},
+            {"route": "/invoices/{id}", "method": "PATCH", "object": "Invoice", "path_params": ["id"], "requires_auth": True, "guards": ["get_current_user"], "ownership_field": "owner_id"},
+            {"route": "/admin/users", "method": "GET", "object": "User", "path_params": [], "requires_auth": True, "guards": ["require_admin"], "ownership_field": None},
+            {"route": "/users", "method": "GET", "object": "User", "path_params": [], "requires_auth": True, "guards": ["get_current_user"], "ownership_field": None},
+        ],
+    }
+    cells = infer_intended_matrix_heuristic(facts)
+    assert len(cells) == 6 * len(ROLES)
+
+    invoice_actions = {c["action"] for c in cells if c["object"] == "Invoice"}
+    assert invoice_actions == {"read", "read_pdf", "update", "update_patch"}
+
+    user_actions = {c["action"] for c in cells if c["object"] == "User"}
+    assert user_actions == {"list", "list_admin"}
+
+
+def test_inference_llm_client_sends_generic_strict_json_and_prints_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("SNITCH_LLM_API_KEY", raising=False)
+
+    facts_path = tmp_path / "facts.json"
+    matrix_path = tmp_path / "intended_matrix.json"
+    facts = extract_from_repo(str(ROOT), output_file=str(facts_path))
+
+    baseline_cells = infer_intended_matrix_heuristic(facts)
+    fake_client = _FakeLLMClient(json.dumps({"cells": baseline_cells}))
+
+    cells = infer_intended_matrix(
+        str(facts_path),
+        output_file=str(matrix_path),
+        client=fake_client,
+    )
+    captured = capsys.readouterr().out
+    assert f"Inference: LLM ({DEFAULT_MODEL})" in captured
+
+    assert len(cells) == 20
+    assert json.loads(matrix_path.read_text(encoding="utf-8")) == cells
+    kwargs = fake_client.completions.last_kwargs
+    assert kwargs is not None
+    assert kwargs["model"] == DEFAULT_MODEL
+    assert kwargs["temperature"] == 0
+    assert kwargs["store"] is False
+    assert kwargs["response_format"] == {"type": "json_object"}
+
+    # System prompt must stay demo-agnostic (no hardcoded demo model/action names).
+    system_prompt = kwargs["messages"][0]["content"]
+    assert "invoice" not in system_prompt.lower()
+    assert "update_role" not in system_prompt.lower()
+
+
+def test_inference_retries_backfills_and_falls_back_gracefully(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    facts = extract_from_repo(str(ROOT), output_file=str(tmp_path / "facts.json"))
+    full_cells = infer_intended_matrix_heuristic(facts)
+    partial_cells = full_cells[:-1]  # omit 1 cell (User list anon)
+
+    # 1. Retry recovers when the second LLM attempt returns all 20 cells.
+    retry_client = _FakeLLMClient([
+        json.dumps({"cells": partial_cells}),
+        json.dumps({"cells": full_cells}),
+    ])
+    cells = infer_intended_matrix(facts, output_file=None, client=retry_client)
+    out = capsys.readouterr().out
+    assert len(retry_client.completions.calls) == 2
+    assert len(cells) == 20
+    assert f"Inference: LLM ({DEFAULT_MODEL})" in out
+
+    # 2. If LLM still omits a cell on retry (require_llm=False), backfill missing cell.
+    still_partial_client = _FakeLLMClient(json.dumps({"cells": partial_cells}))
+    backfilled = infer_intended_matrix(facts, output_file=None, client=still_partial_client)
+    out = capsys.readouterr().out
+    assert len(still_partial_client.completions.calls) == 2
+    assert len(backfilled) == 20
+    assert "with heuristic fallback for missing cells" in out
+
+    # 3. If LLM emits garbage JSON when require_llm=False, fall back to heuristic rules cleanly.
+    broken_client = _FakeLLMClient("not-json")
+    fallback_cells = infer_intended_matrix(facts, output_file=None, client=broken_client)
+    out = capsys.readouterr().out
+    assert len(broken_client.completions.calls) == 2
+    assert len(fallback_cells) == 20
+    assert "Inference: heuristic fallback" in out
+
+
+def test_inference_rejects_non_json_or_invalid_contract_when_required(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    facts = extract_from_repo(str(ROOT), output_file=str(tmp_path / "facts.json"))
+
+    # 1. Non-JSON text must raise InferenceError when require_llm=True.
+    bad_text_client = _FakeLLMClient("Here is your JSON:\n```json\n[]\n```")
+    with pytest.raises(InferenceError, match="strict JSON"):
+        infer_intended_matrix(facts, output_file=None, client=bad_text_client, require_llm=True)
+
+    # 2. Invalid intended value must raise InferenceError when require_llm=True.
+    incomplete_client = _FakeLLMClient(
+        json.dumps(
+            {
+                "cells": [
+                    {
+                        "object": "Invoice",
+                        "action": "read",
+                        "route": "/invoices/{id}",
+                        "method": "GET",
+                        "role": "other",
+                        "intended": "MAYBE",
+                        "reason": "Unsure",
+                        "confidence": 0.5,
+                    }
+                ]
+            }
+        )
+    )
+    with pytest.raises(InferenceError, match="invalid intended value"):
+        infer_intended_matrix(facts, output_file=None, client=incomplete_client, require_llm=True)
+
+    # 3. Missing roles must raise InferenceError when require_llm=True.
+    missing_role_client = _FakeLLMClient(
+        json.dumps(
+            {
+                "cells": [
+                    {
+                        "object": "Invoice",
+                        "action": "read",
+                        "route": "/invoices/{id}",
+                        "method": "GET",
+                        "role": "other",
+                        "intended": "DENY",
+                        "reason": "Blocked for others.",
+                        "confidence": 0.9,
+                    }
+                ]
+            }
+        )
+    )
+    with pytest.raises(InferenceError, match="missing cell"):
+        infer_intended_matrix(facts, output_file=None, client=missing_role_client, require_llm=True)
+
+    # 4. require_llm=True without API key fails explicitly.
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("SNITCH_LLM_API_KEY", raising=False)
+    with pytest.raises(InferenceError, match="No LLM API key configured"):
+        infer_intended_matrix(facts, output_file=None, require_llm=True)
