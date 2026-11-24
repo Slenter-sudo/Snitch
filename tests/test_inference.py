@@ -271,6 +271,8 @@ def test_inference_handles_ownership_through_parent() -> None:
             {"name": "Project", "fields": ["id", "owner_id", "title"], "ownership_field": "owner_id"},
             {"name": "Report", "fields": ["id", "project_id", "summary"], "ownership_field": None},
             {"name": "Note", "fields": ["id", "body"], "ownership_field": None},
+            {"name": "Post", "fields": ["id", "owner_id", "title"], "ownership_field": "owner_id"},
+            {"name": "Comment", "fields": ["id", "post_id", "author_id", "body"], "ownership_field": None},
         ],
         "routes": [
             {
@@ -300,23 +302,52 @@ def test_inference_handles_ownership_through_parent() -> None:
                 "guards": ["get_current_user"],
                 "ownership_field": None,
             },
+            {
+                "route": "/comments/{id}",
+                "method": "GET",
+                "object": "Comment",
+                "path_params": ["id"],
+                "requires_auth": True,
+                "guards": ["get_current_user"],
+                "ownership_field": None,
+            },
         ],
     }
 
     expected_rows = _expected_object_routes(facts)
-    for row in expected_rows:
+    by_obj_route = {(r["object"], r["method"]): r for r in expected_rows}
+    for key in (("Report", "GET"), ("Report", "DELETE"), ("Note", "GET")):
+        row = by_obj_route[key]
         assert row["ownership_field"] == "project_id"
-        assert row["ownership_parent"] == "Project.owner_id via project_id"
+        assert row["ownership_parent"] == "Project.owner_id (project_id)"
+
+    comment_row = by_obj_route[("Comment", "GET")]
+    assert comment_row["ownership_field"] == "author_id"
+    assert "ownership_parent" not in comment_row
 
     cells = infer_intended_matrix_heuristic(facts)
     by_key = {(c["object"], c["action"], c["role"]): c for c in cells}
 
     for obj, action in (("Report", "read"), ("Report", "delete"), ("Note", "read")):
         assert by_key[(obj, action, "owner")]["intended"] == "ALLOW"
+        assert by_key[(obj, action, "owner")]["confidence"] == 0.65
+        assert by_key[(obj, action, "owner")]["confidence"] < LOW_CONFIDENCE_THRESHOLD
+        assert VERIFY_TAG in by_key[(obj, action, "owner")]["reason"]
+        assert by_key[(obj, action, "owner")]["reason"].count("via ") <= 1
+
         assert by_key[(obj, action, "other")]["intended"] == "DENY"
+        assert by_key[(obj, action, "other")]["confidence"] == 0.60
+        assert by_key[(obj, action, "other")]["confidence"] < LOW_CONFIDENCE_THRESHOLD
+        assert VERIFY_TAG in by_key[(obj, action, "other")]["reason"]
+        assert by_key[(obj, action, "other")]["reason"].count("via ") <= 1
+        assert "Project.owner_id (project_id)" in by_key[(obj, action, "other")]["reason"]
+
         assert by_key[(obj, action, "anon")]["intended"] == "DENY"
         assert by_key[(obj, action, "admin")]["intended"] == "ALLOW"
-        assert "Project.owner_id" in by_key[(obj, action, "other")]["reason"]
+
+    assert by_key[("Comment", "read", "other")]["intended"] == "DENY"
+    assert by_key[("Comment", "read", "other")]["confidence"] == 0.96
+    assert "author_id" in by_key[("Comment", "read", "other")]["reason"]
 
 
 def test_inference_flags_low_confidence_cells_with_verify_tag(

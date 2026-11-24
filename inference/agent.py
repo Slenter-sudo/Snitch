@@ -21,6 +21,14 @@ REQUIRED_CELL_KEYS = {
 DEFAULT_MODEL = "gpt-4o-mini"
 LOW_CONFIDENCE_THRESHOLD = 0.7
 VERIFY_TAG = "[verify]"
+DIRECT_OWNERSHIP_CANDIDATES = (
+    "owner_id",
+    "user_id",
+    "tenant_id",
+    "author_id",
+    "creator_id",
+    "created_by",
+)
 
 _ENV_PATH = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -182,6 +190,20 @@ def _disambiguate_actions(rows: list[dict[str, Any]]) -> None:
             row["action"] = candidate
 
 
+def _format_ownership_parent(
+    parent_name: str,
+    parent_owner_field: str | None,
+    existing_parent: str | None,
+    link_field: str,
+) -> str:
+    """Format parent-ownership provenance cleanly without repeated 'via' phrases."""
+    if existing_parent and existing_parent.endswith(")"):
+        return f"{existing_parent[:-1]} -> {link_field})"
+    if existing_parent:
+        return f"{existing_parent} ({link_field})"
+    return f"{parent_name}.{parent_owner_field} ({link_field})"
+
+
 def _resolve_model_ownership(
     facts: dict[str, Any],
 ) -> tuple[dict[str, str | None], dict[str, str], dict[str, str]]:
@@ -204,8 +226,9 @@ def _resolve_model_ownership(
 
         direct = m.get("ownership_field")
         if not direct:
-            for candidate in ("owner_id", "user_id", "tenant_id"):
-                if candidate in (m.get("fields") or []):
+            fields = m.get("fields") or []
+            for candidate in DIRECT_OWNERSHIP_CANDIDATES:
+                if candidate in fields:
                     direct = candidate
                     break
         ownership_fields[name] = direct
@@ -225,11 +248,12 @@ def _resolve_model_ownership(
                 parent_name = slug_to_model.get(target_slug)
                 if parent_name and parent_name != name and ownership_fields.get(parent_name):
                     ownership_fields[name] = field_str
-                    parent_root = (
-                        ownership_parents.get(parent_name)
-                        or f"{parent_name}.{ownership_fields[parent_name]}"
+                    ownership_parents[name] = _format_ownership_parent(
+                        parent_name,
+                        ownership_fields[parent_name],
+                        ownership_parents.get(parent_name),
+                        field_str,
                     )
-                    ownership_parents[name] = f"{parent_root} via {field_str}"
                     changed = True
                     break
         if not changed:
@@ -264,11 +288,12 @@ def _expected_object_routes(facts: dict[str, Any]) -> list[dict[str, Any]]:
                     parent_name = slug_to_model.get(_slugify(param_str[:-3]))
                     if parent_name and ownership_fields.get(parent_name):
                         ownership_field = param_str
-                        parent_root = (
-                            ownership_parents.get(parent_name)
-                            or f"{parent_name}.{ownership_fields[parent_name]}"
+                        ownership_parent = _format_ownership_parent(
+                            parent_name,
+                            ownership_fields[parent_name],
+                            ownership_parents.get(parent_name),
+                            param_str,
                         )
-                        ownership_parent = f"{parent_root} via {param_str}"
                         break
 
         row_data: dict[str, Any] = {
@@ -440,18 +465,23 @@ def _decide_cell_policy(row: dict[str, Any], role: str) -> tuple[str, str, float
 
     if ownership_field and path_params:
         if role == "owner":
-            owner_basis = f" via {ownership_parent}" if ownership_parent else ""
+            if ownership_parent:
+                return (
+                    "ALLOW",
+                    f"{VERIFY_TAG} {obj_name} appears owned via {ownership_parent}, so the parent owner can likely {action} this resource.",
+                    0.65,
+                )
             return (
                 "ALLOW",
-                f"The owner of the {obj_name} can {action} their own resource{owner_basis}.",
+                f"The owner of the {obj_name} can {action} their own resource.",
                 0.98,
             )
         if role == "other":
             if ownership_parent:
                 return (
                     "DENY",
-                    f"{obj_name} is owned through its parent ({ownership_parent}), so another user must not {action} someone else's {obj_name}.",
-                    0.94,
+                    f"{VERIFY_TAG} {obj_name} appears owned via {ownership_parent}, so another user likely should not {action} someone else's {obj_name}.",
+                    0.60,
                 )
             return (
                 "DENY",
@@ -603,8 +633,9 @@ def _call_llm_for_matrix(
         "should ALLOW owner and admin, and DENY other users. "
         "3) Administrative, privilege-management, or moderation operations and admin-scoped endpoints "
         "should ALLOW admin only and DENY owner, other, and anon. "
-        "4) Calibrate confidence: use >= 0.90 when guards or direct/parent ownership are explicit; "
-        "use < 0.70 (e.g. 0.55) and prefix reason with \"[verify]\" when static facts do not confirm whether admin may mutate or delete a user-owned resource without an explicit admin guard, while still setting intended to ALLOW or DENY so the cell is tested."
+        "4) Calibrate confidence: use >= 0.90 when guards or direct ownership_field are explicit; "
+        "use < 0.70 (e.g. 0.55-0.65) and prefix reason with \"[verify]\" whenever ownership is inferred indirectly through a parent model (ownership_parent) "
+        "or when static facts do not confirm whether admin may mutate or delete a user-owned resource without an explicit admin guard, while still setting intended to ALLOW or DENY so the cell is tested."
     )
     user_payload = {
         "roles": list(ROLES),
