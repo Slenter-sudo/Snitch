@@ -2,6 +2,7 @@ import json
 import os
 import re
 import sys
+from dataclasses import replace
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -12,7 +13,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from extractor.parser import extract_from_repo
 from inference.agent import derive_action_name
 from oracle.verdict import verdict
-from provisioner.core import ProvisionError, fresh_user, provision, write_cells_last, write_seed_json
+from provisioner.core import ProvisionError, fresh_user, provision, write_seed_json
 
 WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
@@ -683,6 +684,7 @@ def run_engine(
     admin_password: str | None = None,
     facts_file: str | None = None,
     facts: dict[str, Any] | None = None,
+    max_concurrency: int = 50,
 ) -> list[dict[str, Any]]:
     """Provision users + secret, build cells from facts.json, send live HTTP requests, and write results.json."""
     print("Initialization of core")
@@ -715,19 +717,21 @@ def run_engine(
             facts=facts,
             facts_file=facts_file,
         )
-        indexed_cells = [
-            {"_index": idx, **cell} for idx, cell in enumerate(cells)
-        ]
-        ordered_cells = write_cells_last(indexed_cells)
+        # Imported here because engine.orchestrator imports helpers from this module.
+        from engine.orchestrator import run_blocking_cells, unknown_result
 
-        ordered_results: list[tuple[int, dict[str, Any]]] = []
-        for entry in ordered_cells:
-            idx = entry["_index"]
-            cell = {k: v for k, v in entry.items() if k != "_index"}
+        def run_one_cell(cell: dict[str, Any]) -> dict[str, Any]:
+            cell_session = session
+            if is_write_method(cell["method"]) and cell["role"] == "other":
+                # Each write gets its own throw-away user, so side effects don't leak.
+                actor = _create_isolated_user(active_client, session, "other")
+                if actor is None:
+                    return unknown_result(cell)
+                cell_session = replace(session, accounts={**session.accounts, "other": actor})
             resp, object_changed, curl_cmd, cell_secret = _execute_cell(
-                cell, session, normalized_url, active_client, all_cells=cells
+                cell, cell_session, normalized_url, active_client, all_cells=cells
             )
-            result = evaluate_cell(
+            return evaluate_cell(
                 cell=cell,
                 http_status=resp["status"],
                 response_body=resp["body"],
@@ -735,10 +739,9 @@ def run_engine(
                 curl_cmd=curl_cmd,
                 object_changed=object_changed,
             )
-            ordered_results.append((idx, result))
 
-        ordered_results.sort(key=lambda item: item[0])
-        results = [item[1] for item in ordered_results]
+        # All cells in parallel (max 50 at once), reads first, then writes.
+        results = run_blocking_cells(cells, run_one_cell, max_concurrency=max_concurrency)
     finally:
         if owned_client is not None:
             owned_client.close()
