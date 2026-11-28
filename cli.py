@@ -70,6 +70,7 @@ def main() -> None:
                 base_url=args.url,
                 admin_email=args.admin_email,
                 admin_password=args.admin_password,
+                repo_path=args.repo,
                 facts_file=facts_path,
                 matrix_file=matrix_path,
             )

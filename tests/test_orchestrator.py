@@ -352,6 +352,14 @@ def test_full_chain_inference_orchestrator_oracle_on_demo_repo(tmp_path, monkeyp
     vuln_results = run_full_chain("vuln")
     assert len(vuln_results) == 20
     assert all(r["status"] in {"BREACH", "SAFE"} for r in vuln_results)
+    assert all(isinstance(r.get("reason"), str) and r["reason"] for r in vuln_results)
+    assert all(isinstance(r.get("confidence"), float) for r in vuln_results)
+
+    admin_delete = next(
+        r for r in vuln_results if (r["method"], r["route"], r["role"]) == ("DELETE", "/invoices/{id}", "admin")
+    )
+    assert admin_delete["confidence"] < 0.7
+    assert "[verify]" in admin_delete["reason"]
 
     breaches = {(r["method"], r["route"], r["role"]) for r in vuln_results if r["breach"]}
     assert breaches == {
@@ -377,3 +385,120 @@ def test_full_chain_inference_orchestrator_oracle_on_demo_repo(tmp_path, monkeyp
     assert len(fixed_results) == 20
     assert all(r["status"] == "SAFE" for r in fixed_results)
     assert not any(r["breach"] for r in fixed_results)
+
+
+def test_run_engine_generalizes_post_and_multi_delete_to_non_invoice_models(tmp_path, monkeypatch):
+    """Non-Invoice models with POST/GET/DELETE are seeded, created, and isolated across DELETEs."""
+    import json
+    from fastapi import Depends, FastAPI, Header, HTTPException
+    from pydantic import BaseModel
+    from inference.agent import infer_intended_matrix
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("SNITCH_LLM_API_KEY", raising=False)
+
+    doc_app = FastAPI()
+    users: dict[str, dict] = {}
+    docs: dict[int, dict] = {}
+    uid_seq = 0
+    inv_seq = 0
+    doc_seq = 0
+
+    class Signup(BaseModel):
+        email: str
+        password: str
+
+    class DocIn(BaseModel):
+        title: str
+
+    class InvIn(BaseModel):
+        amount: float
+        note: str
+
+    def current_user(authorization: str | None = Header(default=None)):
+        if not authorization or not authorization.startswith("Bearer "):
+            raise HTTPException(status_code=401)
+        tok = authorization.removeprefix("Bearer ")
+        if tok == "tok-admin":
+            return {"id": 0, "email": "admin@test", "role": "admin"}
+        for u in users.values():
+            if u["token"] == tok:
+                return u
+        raise HTTPException(status_code=401)
+
+    @doc_app.post("/signup")
+    def signup(body: Signup):
+        nonlocal uid_seq
+        uid_seq += 1
+        u = {"id": uid_seq, "email": body.email, "role": "user", "token": f"tok-{uid_seq}"}
+        users[body.email] = u
+        return {"id": uid_seq, "email": body.email, "role": "user"}
+
+    @doc_app.post("/login")
+    def login(body: Signup):
+        if body.email == "admin@test":
+            return {"token": "tok-admin"}
+        return {"token": users[body.email]["token"]}
+
+    @doc_app.post("/invoices")
+    def create_inv(body: InvIn, u=Depends(current_user)):
+        nonlocal inv_seq
+        inv_seq += 1
+        return {"id": inv_seq, "owner_id": u["id"], "amount": body.amount, "note": body.note}
+
+    @doc_app.post("/documents")
+    def create_doc(body: DocIn, u=Depends(current_user)):
+        nonlocal doc_seq
+        doc_seq += 1
+        docs[doc_seq] = {"id": doc_seq, "owner_id": u["id"], "title": body.title}
+        return docs[doc_seq]
+
+    @doc_app.get("/documents/{id}")
+    def read_doc(id: int, u=Depends(current_user)):
+        doc = docs.get(id)
+        if not doc:
+            raise HTTPException(status_code=404)
+        return doc  # deliberate BOLA leak
+
+    @doc_app.delete("/documents/{id}")
+    def delete_doc(id: int, u=Depends(current_user)):
+        doc = docs.get(id)
+        if not doc:
+            raise HTTPException(status_code=404)
+        if doc["owner_id"] != u["id"] and u["role"] != "admin":
+            raise HTTPException(status_code=403)
+        del docs[id]
+        return {"deleted": True}
+
+    custom_facts = {
+        "models": [
+            {"name": "Document", "fields": ["id", "owner_id", "title"], "ownership_field": "owner_id"}
+        ],
+        "routes": [
+            {"route": "/documents", "method": "POST", "object": "Document", "path_params": [], "request_model": "DocIn", "requires_auth": True, "guards": ["current_user"], "ownership_field": "owner_id"},
+            {"route": "/documents/{id}", "method": "GET", "object": "Document", "path_params": ["id"], "request_model": None, "requires_auth": True, "guards": ["current_user"], "ownership_field": "owner_id"},
+            {"route": "/documents/{id}", "method": "DELETE", "object": "Document", "path_params": ["id"], "request_model": None, "requires_auth": True, "guards": ["current_user"], "ownership_field": "owner_id"},
+        ],
+    }
+    matrix = infer_intended_matrix(custom_facts, output_file=None)
+    results_file = tmp_path / "doc-results.json"
+
+    with TestClient(doc_app) as client:
+        results = run_engine(
+            output_file=str(results_file),
+            client=client,
+            admin_email="admin@test",
+            admin_password="pw",
+            facts=custom_facts,
+            intended_matrix=matrix,
+        )
+
+    assert len(results) == 12
+    assert all(r["status"] in {"BREACH", "SAFE"} for r in results)
+    doc_breach = next(r for r in results if (r["method"], r["role"]) == ("GET", "other"))
+    assert doc_breach["status"] == "BREACH"
+    assert doc_breach["secret_found"] is True
+    assert all(r["status"] == "SAFE" for r in results if r["method"] == "POST")
+    assert all(r["status"] == "SAFE" for r in results if r["method"] == "DELETE")
+    saved = json.loads(results_file.read_text(encoding="utf-8"))
+    assert len(saved) == 12
