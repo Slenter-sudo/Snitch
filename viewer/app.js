@@ -6,6 +6,10 @@
 //   3. results.sample.json next to this page (fake data, shown with a banner)
 // You can also pick or drop any results.json file.
 //
+// coverage.json (written next to results.json) gives the line under the matrix:
+// "N tested · M unmapped · K breaches" and the routes that are not in the grid.
+// It is loaded from the same folder as results.json, or picked / dropped with it.
+//
 // SECURITY: response bodies come from the app being scanned, so they are untrusted.
 // Every value from results.json is put on the page with textContent / createTextNode,
 // never innerHTML.
@@ -16,6 +20,7 @@ const ROLE_ORDER = ["owner", "other", "admin", "anon"];
 const STATUSES = ["BREACH", "SAFE", "UNKNOWN"];
 const DEFAULT_SRC = "../output/results.json";
 const SAMPLE_SRC = "results.sample.json";
+const SAMPLE_COVERAGE_SRC = "coverage.sample.json";
 
 // --- data -----------------------------------------------------------------------
 function normStatus(value) {
@@ -93,17 +98,56 @@ function preWithSecret(text, secretPattern) {
 }
 
 // --- rendering --------------------------------------------------------------------------
-const state = { matrix: null, selected: null };
+const state = { matrix: null, selected: null, results: null, coverage: null };
 
-function render(results, sourceLabel) {
+function render(results, sourceLabel, coverage = null) {
   const matrix = buildMatrix(results);
   state.matrix = matrix;
   state.selected = null;
+  state.results = results;
+  state.coverage = coverage;
 
   document.getElementById("source").textContent = `Source: ${sourceLabel}`;
   renderSummary(matrix);
   renderTable(matrix);
+  renderCoverage();
   document.getElementById("details").hidden = true;
+}
+
+/** The honest line under the matrix, plus every route that is not in the grid. */
+function renderCoverage() {
+  const box = document.getElementById("coverage");
+  const results = Array.isArray(state.results) ? state.results : [];
+  const cov = state.coverage && typeof state.coverage === "object" ? state.coverage : null;
+  const statuses = results.map((r) => normStatus(r && r.status));
+  const count = (s) => statuses.filter((x) => x === s).length;
+
+  const tested = cov && Number.isFinite(cov.tested) ? cov.tested : count("SAFE") + count("BREACH");
+  const breaches = cov && Number.isFinite(cov.breaches) ? cov.breaches : count("BREACH");
+  const unknown = cov && Number.isFinite(cov.unknown) ? cov.unknown : count("UNKNOWN");
+  const unmapped = cov && Array.isArray(cov.unmapped) ? cov.unmapped : null;
+
+  const parts = [`${tested} tested`, `${unmapped ? unmapped.length : "?"} unmapped`, `${breaches} breaches`];
+  if (unknown) parts.push(`${unknown} unknown`);
+  const children = [el("p", { class: "line", text: parts.join(" · ") })];
+
+  if (!unmapped) {
+    children.push(el("p", { class: "note", text: "Unmapped routes are not known: coverage.json was not found. Open it together with results.json." }));
+  } else if (unmapped.length === 0) {
+    children.push(el("p", { class: "note", text: "Every route found in the code is in the grid." }));
+  } else {
+    children.push(el("p", { class: "note", text: "Found in the code but not in the grid:" }));
+    const list = el("ul");
+    for (const item of unmapped) {
+      if (!item || typeof item !== "object") continue;
+      list.append(el("li", {},
+        el("code", { text: `${item.method || ""} ${item.route || ""}`.trim() }),
+        el("span", { class: "reason", text: item.reason ? ` — ${item.reason}` : "" })));
+    }
+    children.push(list);
+  }
+  box.replaceChildren(...children);
+  box.hidden = false;
 }
 
 function renderSummary(matrix) {
@@ -148,11 +192,14 @@ function renderTable(matrix) {
 
 function cellButton(cell, row, role) {
   const http = cell.http_status == null ? "no answer" : `HTTP ${cell.http_status}`;
-  const label = `${row.object} ${row.action} as ${role}: ${cell.status}, intended ${cell.intended}, ${http}`;
+  const why = cell.status === "UNKNOWN" && cell.unknown_reason ? String(cell.unknown_reason) : "";
+  const label = `${row.object} ${row.action} as ${role}: ${cell.status}, intended ${cell.intended}, ${http}` +
+    (why ? `, because ${why}` : "");
   const btn = el("button",
     { type: "button", class: `cell ${cell.status}`, "aria-pressed": "false", "aria-label": label },
     el("span", { class: "verdict", text: cell.status }),
-    el("span", { class: "meta", text: `${cell.intended || "?"} · ${http}` }));
+    el("span", { class: "meta", text: `${cell.intended || "?"} · ${http}` }),
+    why ? el("span", { class: "why", text: why, title: why }) : null);
   btn.addEventListener("click", () => select(btn, cell));
   return btn;
 }
@@ -181,6 +228,9 @@ function renderDetails(c) {
     ["HTTP status", c.http_status == null ? "no answer" : String(c.http_status)],
     ["Secret found", c.secret_found ? "yes" : "no"],
   ];
+  if (c.status === "UNKNOWN") facts.push(["Why unknown", c.unknown_reason || "not given"]);
+  if (c.reason) facts.push(["Why intended", c.reason]);
+  if (c.confidence != null) facts.push(["Confidence", String(c.confidence)]);
   const dl = el("dl");
   for (const [k, v] of facts) dl.append(el("dt", { text: k }), el("dd", { text: v ?? "—" }));
 
@@ -214,11 +264,29 @@ async function fetchJson(url) {
   return res.json();
 }
 
+/** coverage.json lives next to results.json: output/results.json -> output/coverage.json */
+function coverageUrlFor(resultsUrl) {
+  const cut = resultsUrl.lastIndexOf("/") + 1;
+  const folder = resultsUrl.slice(0, cut);
+  const name = resultsUrl.slice(cut).split(/[?#]/)[0];
+  return folder + (name.includes("results") ? name.replace("results", "coverage") : "coverage.json");
+}
+
+async function fetchCoverage(url) {
+  try {
+    const data = await fetchJson(url);
+    return data && typeof data === "object" && !Array.isArray(data) ? data : null;
+  } catch {
+    return null;
+  }
+}
+
 async function loadInitial() {
   const src = new URLSearchParams(location.search).get("src");
   if (src) {
     try {
-      render(await fetchJson(src), src);
+      const results = await fetchJson(src);
+      render(results, src, await fetchCoverage(coverageUrlFor(src)));
       showBanner("");
     } catch (err) {
       document.getElementById("source").textContent = "No data loaded";
@@ -227,11 +295,13 @@ async function loadInitial() {
     return;
   }
   try {
-    render(await fetchJson(DEFAULT_SRC), DEFAULT_SRC);
+    const results = await fetchJson(DEFAULT_SRC);
+    render(results, DEFAULT_SRC, await fetchCoverage(coverageUrlFor(DEFAULT_SRC)));
     showBanner("");
   } catch {
     try {
-      render(await fetchJson(SAMPLE_SRC), `${SAMPLE_SRC} (fake data)`);
+      const results = await fetchJson(SAMPLE_SRC);
+      render(results, `${SAMPLE_SRC} (fake data)`, await fetchCoverage(SAMPLE_COVERAGE_SRC));
       showBanner("Showing SAMPLE data. Run a scan to create output/results.json, or open a results.json file.");
     } catch {
       document.getElementById("source").textContent = "No data loaded";
@@ -240,19 +310,44 @@ async function loadInitial() {
   }
 }
 
-function loadFile(file) {
-  if (!file) return;
-  file.text()
-    .then((text) => {
-      render(JSON.parse(text), file.name);
-      showBanner("");
-    })
-    .catch((err) => showBanner(`Could not read ${file.name}: ${err.message}`, true));
+/** Picked or dropped files: a JSON list is results.json, an object with "unmapped" is coverage.json. */
+async function loadFiles(fileList) {
+  const files = [...(fileList || [])];
+  if (files.length === 0) return;
+  let results = null;
+  let resultsName = "";
+  let coverage = null;
+  for (const file of files) {
+    try {
+      const data = JSON.parse(await file.text());
+      if (Array.isArray(data)) {
+        results = data;
+        resultsName = file.name;
+      } else if (data && typeof data === "object" && "unmapped" in data) {
+        coverage = data;
+      } else {
+        throw new Error("not a results.json list or a coverage.json object");
+      }
+    } catch (err) {
+      showBanner(`Could not read ${file.name}: ${err.message}`, true);
+      return;
+    }
+  }
+  if (results) {
+    render(results, resultsName, coverage);
+  } else if (state.results) {
+    state.coverage = coverage; // only coverage.json was given: keep the current matrix
+    renderCoverage();
+  } else {
+    showBanner("Open results.json too: coverage.json alone has no matrix.", true);
+    return;
+  }
+  showBanner("");
 }
 
 function wireInputs() {
   document.getElementById("file").addEventListener("change", (e) => {
-    loadFile(e.target.files[0]);
+    loadFiles(e.target.files);
     e.target.value = ""; // so picking the same file again (after a rescan) still fires "change"
   });
   document.addEventListener("dragover", (e) => { e.preventDefault(); document.body.classList.add("dragging"); });
@@ -260,7 +355,7 @@ function wireInputs() {
   document.addEventListener("drop", (e) => {
     e.preventDefault();
     document.body.classList.remove("dragging");
-    loadFile(e.dataTransfer.files[0]);
+    loadFiles(e.dataTransfer.files);
   });
 }
 

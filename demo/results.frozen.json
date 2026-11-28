@@ -82,6 +82,7 @@
             "curl": "",
             "response": "",
             "fix": ""
-        }
+        },
+        "unknown_reason": "no admin account: pass --admin-email and --admin-password"
     }
 ]

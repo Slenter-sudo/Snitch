@@ -26,7 +26,13 @@ The page loads, in order:
 2. `../output/results.json` (what `python cli.py run` writes)
 3. `results.sample.json` (fake data, shown with a "SAMPLE data" banner)
 
-You can also click **Open results.json…** or drop a file on the page. That works
+Next to the results it also loads `coverage.json` from the same folder
+(`coverage.sample.json` for the sample). Under the matrix the page shows
+**"N tested · M unmapped · K breaches"** and lists every route from the code that is
+not in the grid, with the reason. Grey cells show why they are grey.
+
+You can also click **Open results.json…** or drop files on the page. Pick
+`results.json` and `coverage.json` together to get the unmapped list. That works
 even when the page is opened straight from disk.
 
 ## Security

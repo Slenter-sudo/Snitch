@@ -81,6 +81,8 @@ Each item has:
 - secret_found: true if the secret we planted (MARKER-xxxx) showed up in the response. secret_found only means a breach when the intended value is DENY.
 - breach: true when the status is BREACH
 - poc: the proof
+- unknown_reason (only when status is UNKNOWN): a short, plain reason why the cell is grey, for example "no admin account: pass --admin-email and --admin-password" or "the app crashed (HTTP 500)".
+- reason, confidence (optional): copied from intended_matrix.json, so the viewer can show why the cell was expected to be ALLOW or DENY and whether a person should check it.
 
 The three possible statuses:
 - BREACH: access that should have been blocked really happened. Either the planted secret leaked or an object was changed.
@@ -93,6 +95,23 @@ The proof (poc) has three parts:
 - curl: a command that repeats the request. Use <token> as a placeholder and never put a real token here.
 - response: what the server answered, with the planted secret visible
 - fix: a one-line suggestion for fixing the problem. It stays empty until the fix agent exists.
+
+
+4. coverage.json
+
+Written next to results.json. It makes the coverage honest: every route found in facts.json is either in the grid (results.json) or in the unmapped list here.
+
+{
+  "tested": 15,          cells with a real verdict (SAFE or BREACH)
+  "unknown": 5,          grey cells (each has unknown_reason in results.json)
+  "breaches": 3,
+  "unmapped_count": 2,
+  "unmapped": [          routes from facts.json that got no cells, with the reason
+    {"method": "POST", "route": "/signup", "reason": "sign-up / login route (Snitch uses it to create the test users)"}
+  ]
+}
+
+The viewer shows it under the matrix as: "15 tested · 2 unmapped · 3 breaches · 5 unknown", followed by the unmapped routes by name.
 
 
 RULES
