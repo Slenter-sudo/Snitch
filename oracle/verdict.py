@@ -34,7 +34,7 @@ def get_verdict(
             return "BREACH"
 
     if not is_write and 200 <= status_code < 300 and not secret:
-        return "BREACH"
+        return "UNKNOWN"
 
     return "SAFE"
 

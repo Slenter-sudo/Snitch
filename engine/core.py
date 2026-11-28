@@ -310,14 +310,9 @@ def evaluate_cell(
     is_write = is_write_method(method)
 
     secret_found = bool(secret and response_body and secret in response_body)
-    effective_secret = (
-        ""
-        if (str(cell.get("route", "")).startswith("/admin") and not secret_found)
-        else secret
-    )
     status = verdict(
         response={"status": http_status, "body": response_body},
-        secret=effective_secret,
+        secret=secret,
         write=is_write,
         intended=intended,
         object_changed=object_changed,
@@ -406,6 +401,74 @@ def _create_isolated_user(
     return account
 
 
+def _extract_role_from_user_payload(data: Any, target_id: int) -> str | None:
+    """Extract target_id's role from a user dict, a list of user dicts, or a wrapper dict."""
+    if isinstance(data, dict):
+        if "role" in data and data.get("id") in (None, target_id):
+            role_val = data.get("role")
+            return role_val if isinstance(role_val, str) else None
+        for val in data.values():
+            if isinstance(val, list):
+                found = _extract_role_from_user_payload(val, target_id)
+                if found is not None:
+                    return found
+    elif isinstance(data, list):
+        for item in data:
+            if isinstance(item, dict) and item.get("id") == target_id and "role" in item:
+                role_val = item.get("role")
+                return role_val if isinstance(role_val, str) else None
+    return None
+
+
+def _collect_role_verification_routes(
+    cell: dict[str, Any],
+    all_cells: list[dict[str, Any]] | None,
+) -> list[str]:
+    """Collect candidate GET routes (admin list endpoints and user detail endpoints) to verify role change."""
+    admin_get_routes: list[str] = []
+    object_get_routes: list[str] = []
+    if all_cells:
+        allowed_admin = {
+            str(c.get("route", ""))
+            for c in all_cells
+            if str(c.get("method", "")).upper() == "GET"
+            and c.get("role") == "admin"
+            and str(c.get("intended", "")).upper() == "ALLOW"
+            and "{" not in str(c.get("route", ""))
+        }
+        denied_other = {
+            str(c.get("route", ""))
+            for c in all_cells
+            if str(c.get("method", "")).upper() == "GET"
+            and c.get("role") == "other"
+            and str(c.get("intended", "")).upper() == "DENY"
+            and "{" not in str(c.get("route", ""))
+        }
+        for c in all_cells:
+            route = str(c.get("route", ""))
+            if str(c.get("method", "")).upper() != "GET" or not route:
+                continue
+            if route in allowed_admin and route in denied_other:
+                if route not in admin_get_routes:
+                    admin_get_routes.append(route)
+            elif c.get("object") == cell.get("object") and route not in object_get_routes:
+                object_get_routes.append(route)
+
+    if "/admin/users" not in admin_get_routes:
+        admin_get_routes.append("/admin/users")
+
+    base_user_route = cell["route"].rsplit("/role", 1)[0]
+    derived_routes = (
+        [base_user_route] if base_user_route and base_user_route != cell["route"] else []
+    )
+
+    candidates: list[str] = []
+    for route in [*admin_get_routes, *derived_routes, *object_get_routes]:
+        if route not in candidates:
+            candidates.append(route)
+    return candidates
+
+
 def _verify_role_change_via_get(
     cell: dict[str, Any],
     session: Any,
@@ -413,46 +476,41 @@ def _verify_role_change_via_get(
     target_id: int,
     normalized_url: str,
     active_client: httpx.Client,
+    all_cells: list[dict[str, Any]] | None = None,
 ) -> bool | None:
     """Verify with a separate GET request whether target_id actually has role 'admin'."""
     verifier = session.accounts.get("admin") or user_or_token
-    verify_resp = send(
-        token=verifier,
-        method="GET",
-        path="/admin/users",
-        base_url=normalized_url,
-        client=active_client,
-    )
-    if verify_resp["status"] == 200:
-        try:
-            users_data = json.loads(verify_resp["body"])
-        except (ValueError, TypeError):
-            users_data = None
-        if isinstance(users_data, list):
-            for item in users_data:
-                if isinstance(item, dict) and item.get("id") == target_id:
-                    return item.get("role") == "admin"
-        return None
-    if verify_resp["status"] == 403 and verifier is user_or_token and user_or_token is not None:
+    candidates = _collect_role_verification_routes(cell, all_cells)
+    saw_admin_forbidden = False
+
+    for candidate_path in candidates:
+        has_param = "{" in candidate_path
+        verify_resp = send(
+            token=verifier,
+            method="GET",
+            path=candidate_path,
+            object_id=target_id if has_param else None,
+            base_url=normalized_url,
+            client=active_client,
+        )
+        if verify_resp["status"] == 200:
+            try:
+                parsed = json.loads(verify_resp["body"])
+            except (ValueError, TypeError):
+                parsed = None
+            found_role = _extract_role_from_user_payload(parsed, target_id)
+            if found_role is not None:
+                return found_role == "admin"
+        elif (
+            verify_resp["status"] == 403
+            and not has_param
+            and verifier is user_or_token
+            and user_or_token is not None
+        ):
+            saw_admin_forbidden = True
+
+    if saw_admin_forbidden:
         return False
-    if verify_resp["status"] == 404:
-        base_user_route = cell["route"].rsplit("/role", 1)[0]
-        if base_user_route and base_user_route != cell["route"]:
-            user_resp = send(
-                token=verifier,
-                method="GET",
-                path=base_user_route,
-                object_id=target_id,
-                base_url=normalized_url,
-                client=active_client,
-            )
-            if user_resp["status"] == 200:
-                try:
-                    user_data = json.loads(user_resp["body"])
-                except (ValueError, TypeError):
-                    user_data = None
-                if isinstance(user_data, dict) and "role" in user_data:
-                    return user_data.get("role") == "admin"
     return None
 
 
@@ -461,6 +519,7 @@ def _execute_role_bfla_cell(
     session: Any,
     normalized_url: str,
     active_client: httpx.Client,
+    all_cells: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], bool | None, str, str]:
     """Execute a role-update BFLA cell with an isolated throw-away user."""
     role = cell["role"]
@@ -505,6 +564,7 @@ def _execute_role_bfla_cell(
             target_id=target_id,
             normalized_url=normalized_url,
             active_client=active_client,
+            all_cells=all_cells,
         )
 
     curl_cmd = _build_curl_cmd(
@@ -523,6 +583,7 @@ def _execute_cell(
     session: Any,
     normalized_url: str,
     active_client: httpx.Client,
+    all_cells: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], bool | None, str, str]:
     """Execute one matrix cell against the target app and return response, change flag, curl, secret."""
     role = cell["role"]
@@ -531,17 +592,31 @@ def _execute_cell(
         return {"status": None, "body": ""}, False, "", ""
 
     has_path_params = "{" in cell["route"]
-    is_role_bfla = cell["object"] == "User" and (
-        cell.get("action") == "update_role" or cell["route"].rstrip("/").endswith("/role")
+    is_role_bfla = (
+        cell.get("action") == "update_role"
+        or cell["route"].rstrip("/").endswith("/role")
     )
     if is_role_bfla:
-        return _execute_role_bfla_cell(cell, session, normalized_url, active_client)
+        return _execute_role_bfla_cell(
+            cell,
+            session,
+            normalized_url,
+            active_client,
+            all_cells=all_cells,
+        )
 
     target_obj = session.objects.get(cell["object"])
+    owner_acc = session.accounts.get("owner")
+    if target_obj is not None:
+        cell_secret = target_obj.secret
+    elif cell["object"] == "User" and owner_acc is not None and owner_acc.email:
+        cell_secret = owner_acc.email
+    else:
+        cell_secret = ""
+
     user_or_token = None if role == "anon" else session.accounts.get(role)
 
     if not has_path_params:
-        cell_secret = ""
         resolved_path = _resolve_path(cell["route"])
         resp = send(
             token=user_or_token,
@@ -650,7 +725,7 @@ def run_engine(
             idx = entry["_index"]
             cell = {k: v for k, v in entry.items() if k != "_index"}
             resp, object_changed, curl_cmd, cell_secret = _execute_cell(
-                cell, session, normalized_url, active_client
+                cell, session, normalized_url, active_client, all_cells=cells
             )
             result = evaluate_cell(
                 cell=cell,

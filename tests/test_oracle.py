@@ -852,7 +852,7 @@ def test_run_engine_marks_put_200_and_unprovisioned_objects_as_unknown() -> None
         assert cell["breach"] is False
 
 
-def test_deny_admin_route_200_without_secret_is_breach() -> None:
+def test_deny_admin_route_200_requires_secret_for_breach() -> None:
     assert (
         get_verdict(
             status_code=200,
@@ -860,7 +860,16 @@ def test_deny_admin_route_200_without_secret_is_breach() -> None:
             secret="",
             intended="DENY",
         )
-        == "BREACH"
+        == "UNKNOWN"
+    )
+    assert (
+        get_verdict(
+            status_code=200,
+            response_body="<html>login</html>",
+            secret="",
+            intended="DENY",
+        )
+        == "UNKNOWN"
     )
 
     admin_cell = {
@@ -871,16 +880,85 @@ def test_deny_admin_route_200_without_secret_is_breach() -> None:
         "role": "other",
         "intended": "DENY",
     }
-    for passed_secret in ("", "MARKER-1234"):
-        evaluated = evaluate_cell(
-            cell=admin_cell,
-            http_status=200,
-            response_body='[{"id": 1, "email": "admin@demo.local"}]',
-            secret=passed_secret,
-            curl_cmd="curl -X GET http://127.0.0.1:8000/admin/users -H 'Authorization: Bearer <other_token>'",
-        )
-        assert evaluated["status"] == "BREACH"
-        assert evaluated["breach"] is True
+    canary_email = "snitch-test-userA@snitch.test"
+    leaked = evaluate_cell(
+        cell=admin_cell,
+        http_status=200,
+        response_body=f'[{{"id": 1, "email": "{canary_email}"}}]',
+        secret=canary_email,
+        curl_cmd="curl -X GET http://127.0.0.1:8000/admin/users -H 'Authorization: Bearer <other_token>'",
+    )
+    assert leaked["status"] == "BREACH"
+    assert leaked["secret_found"] is True
+    assert leaked["breach"] is True
+
+    login_html = evaluate_cell(
+        cell=admin_cell,
+        http_status=200,
+        response_body="<html>login</html>",
+        secret=canary_email,
+        curl_cmd="curl -X GET http://127.0.0.1:8000/admin/users -H 'Authorization: Bearer <other_token>'",
+    )
+    assert login_html["status"] != "BREACH"
+    assert login_html["secret_found"] is False
+    assert login_html["breach"] is False
+
+    # End-to-end engine check: leaking provisioned owner's canary email on /admin/users is BREACH.
+    users: list[dict[str, object]] = []
+    inv_seq = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal inv_seq
+        path = request.url.path
+        method = request.method.upper()
+        if method == "POST" and path == "/signup":
+            body = json.loads(request.content.decode("utf-8"))
+            user_id = len(users) + 1
+            users.append({"id": user_id, "email": body["email"], "role": "user"})
+            return httpx.Response(200, json={"id": user_id})
+        if method == "POST" and path == "/login":
+            return httpx.Response(200, json={"token": "tok"})
+        if method == "POST" and path == "/invoices":
+            inv_seq += 1
+            body = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(200, json={"id": inv_seq, "note": body.get("note", "")})
+        if method == "GET" and path == "/admin/users":
+            return httpx.Response(200, json=users)
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    custom_facts = {
+        "models": [
+            {"name": "User", "fields": ["id", "email", "role"], "ownership_field": None},
+        ],
+        "routes": [
+            {
+                "route": "/admin/users",
+                "method": "GET",
+                "object": "User",
+                "path_params": [],
+                "requires_auth": True,
+                "guards": ["require_admin"],
+                "ownership_field": None,
+            },
+        ],
+    }
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        results_file = os.path.join(tmp_dir, "results.json")
+        with httpx.Client(base_url="http://127.0.0.1:8000", transport=httpx.MockTransport(handler)) as client:
+            results = run_engine(
+                output_file=results_file,
+                base_url="http://127.0.0.1:8000",
+                client=client,
+                facts=custom_facts,
+            )
+
+    admin_other = next(
+        r for r in results if r["route"] == "/admin/users" and r["role"] == "other"
+    )
+    assert admin_other["status"] == "BREACH"
+    assert admin_other["secret_found"] is True
+    assert admin_other["breach"] is True
 
 
 def test_role_bfla_echo_without_state_change_is_not_breach() -> None:
@@ -997,6 +1075,78 @@ def test_role_bfla_marks_unknown_when_fresh_user_fails() -> None:
     assert put_other["status"] == "UNKNOWN"
     assert put_other["http_status"] is None
     assert put_other["breach"] is False
+
+
+def test_role_bfla_verifies_via_non_demo_user_get_route() -> None:
+    user_seq = 0
+    inv_seq = 0
+    roles_by_id: dict[int, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal user_seq, inv_seq
+        path = request.url.path
+        method = request.method.upper()
+        if method == "POST" and path == "/signup":
+            user_seq += 1
+            roles_by_id[user_seq] = "user"
+            return httpx.Response(200, json={"id": user_seq})
+        if method == "POST" and path == "/login":
+            return httpx.Response(200, json={"token": "tok"})
+        if method == "POST" and path == "/invoices":
+            inv_seq += 1
+            body = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(200, json={"id": inv_seq, "note": body.get("note", "")})
+        if method == "PUT" and path.startswith("/api/accounts/") and path.endswith("/role"):
+            target_id = int(path.split("/")[3])
+            body = json.loads(request.content.decode("utf-8"))
+            roles_by_id[target_id] = body["role"]
+            return httpx.Response(200, json={"id": target_id, "role": roles_by_id[target_id]})
+        if method == "GET" and path.startswith("/api/accounts/"):
+            target_id = int(path.split("/")[3])
+            return httpx.Response(200, json={"id": target_id, "role": roles_by_id.get(target_id, "user")})
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    custom_facts = {
+        "models": [
+            {"name": "Account", "fields": ["id", "email", "role"], "ownership_field": None},
+        ],
+        "routes": [
+            {
+                "route": "/api/accounts/{account_id}/role",
+                "method": "PUT",
+                "object": "Account",
+                "path_params": ["account_id"],
+                "request_model": "RoleBody",
+                "requires_auth": True,
+                "ownership_field": None,
+            },
+            {
+                "route": "/api/accounts/{account_id}",
+                "method": "GET",
+                "object": "Account",
+                "path_params": ["account_id"],
+                "requires_auth": True,
+                "ownership_field": None,
+            },
+        ],
+    }
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        results_file = os.path.join(tmp_dir, "results.json")
+        with httpx.Client(base_url="http://127.0.0.1:8000", transport=httpx.MockTransport(handler)) as client:
+            results = run_engine(
+                output_file=results_file,
+                base_url="http://127.0.0.1:8000",
+                client=client,
+                facts=custom_facts,
+            )
+
+    put_other = next(
+        r for r in results if r["route"] == "/api/accounts/{account_id}/role" and r["role"] == "other"
+    )
+    assert put_other["object"] == "Account"
+    assert put_other["status"] == "BREACH"
+    assert put_other["breach"] is True
 
 
 if __name__ == "__main__":
