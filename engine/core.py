@@ -309,14 +309,19 @@ def evaluate_cell(
     intended = cell["intended"].upper()
     is_write = is_write_method(method)
 
+    secret_found = bool(secret and response_body and secret in response_body)
+    effective_secret = (
+        ""
+        if (str(cell.get("route", "")).startswith("/admin") and not secret_found)
+        else secret
+    )
     status = verdict(
         response={"status": http_status, "body": response_body},
-        secret=secret,
+        secret=effective_secret,
         write=is_write,
         intended=intended,
         object_changed=object_changed,
     )
-    secret_found = bool(secret and response_body and secret in response_body)
     breach = status == "BREACH"
     poc = (
         {"curl": curl_cmd, "response": response_body, "fix": ""}
@@ -386,16 +391,69 @@ def _build_curl_cmd(
     return f"curl -X {method} {normalized_url}{resolved_path}{auth_flag}{body_flag}"
 
 
-def _pick_fresh_or_existing(
+def _create_isolated_user(
     active_client: httpx.Client,
     session: Any,
     role: str,
-) -> Any:
-    """Create a throw-away user for isolated write tests, falling back to session account."""
+) -> Any | None:
+    """Create a throw-away user for isolated write tests, returning None if creation fails."""
     try:
-        return fresh_user(active_client, session, role=role)
-    except ProvisionError:
-        return session.accounts.get(role)
+        account = fresh_user(active_client, session, role=role)
+    except (ProvisionError, httpx.HTTPError):
+        return None
+    if account is None or account.user_id is None:
+        return None
+    return account
+
+
+def _verify_role_change_via_get(
+    cell: dict[str, Any],
+    session: Any,
+    user_or_token: Any,
+    target_id: int,
+    normalized_url: str,
+    active_client: httpx.Client,
+) -> bool | None:
+    """Verify with a separate GET request whether target_id actually has role 'admin'."""
+    verifier = session.accounts.get("admin") or user_or_token
+    verify_resp = send(
+        token=verifier,
+        method="GET",
+        path="/admin/users",
+        base_url=normalized_url,
+        client=active_client,
+    )
+    if verify_resp["status"] == 200:
+        try:
+            users_data = json.loads(verify_resp["body"])
+        except (ValueError, TypeError):
+            users_data = None
+        if isinstance(users_data, list):
+            for item in users_data:
+                if isinstance(item, dict) and item.get("id") == target_id:
+                    return item.get("role") == "admin"
+        return None
+    if verify_resp["status"] == 403 and verifier is user_or_token and user_or_token is not None:
+        return False
+    if verify_resp["status"] == 404:
+        base_user_route = cell["route"].rsplit("/role", 1)[0]
+        if base_user_route and base_user_route != cell["route"]:
+            user_resp = send(
+                token=verifier,
+                method="GET",
+                path=base_user_route,
+                object_id=target_id,
+                base_url=normalized_url,
+                client=active_client,
+            )
+            if user_resp["status"] == 200:
+                try:
+                    user_data = json.loads(user_resp["body"])
+                except (ValueError, TypeError):
+                    user_data = None
+                if isinstance(user_data, dict) and "role" in user_data:
+                    return user_data.get("role") == "admin"
+    return None
 
 
 def _execute_role_bfla_cell(
@@ -407,31 +465,25 @@ def _execute_role_bfla_cell(
     """Execute a role-update BFLA cell with an isolated throw-away user."""
     role = cell["role"]
     method = cell["method"].upper()
-    fallback_acc = session.accounts.get(role)
-    fallback_other = session.accounts.get("other")
 
     if role in ("other", "owner"):
-        actor = _pick_fresh_or_existing(active_client, session, role)
+        actor = _create_isolated_user(active_client, session, role)
+        if actor is None:
+            return {"status": None, "body": ""}, False, "", ""
         user_or_token = actor
-        target_id = (
-            actor.user_id
-            if actor is not None and actor.user_id is not None
-            else (fallback_acc.user_id if fallback_acc is not None else None)
-        )
+        target_id = actor.user_id
     elif role == "admin":
         user_or_token = session.accounts.get("admin")
-        target_acc = _pick_fresh_or_existing(active_client, session, "other")
-        target_id = (
-            target_acc.user_id
-            if target_acc is not None and target_acc.user_id is not None
-            else (fallback_other.user_id if fallback_other is not None else None)
-        )
+        target_acc = _create_isolated_user(active_client, session, "other")
+        if target_acc is None:
+            return {"status": None, "body": ""}, False, "", ""
+        target_id = target_acc.user_id
     else:
         user_or_token = None
-        target_id = fallback_other.user_id if fallback_other is not None else None
-
-    if target_id is None:
-        return {"status": None, "body": ""}, False, "", ""
+        target_acc = _create_isolated_user(active_client, session, "other")
+        if target_acc is None:
+            return {"status": None, "body": ""}, False, "", ""
+        target_id = target_acc.user_id
 
     payload = {"role": "admin"}
     resolved_path = _resolve_path(cell["route"], object_id=target_id)
@@ -446,12 +498,13 @@ def _execute_role_bfla_cell(
     )
     object_changed: bool | None = False
     if is_write_method(method) and resp["status"] in (200, 201, 204):
-        try:
-            data = json.loads(resp["body"])
-        except (ValueError, TypeError):
-            data = None
-        object_changed = (
-            True if isinstance(data, dict) and data.get("role") == "admin" else None
+        object_changed = _verify_role_change_via_get(
+            cell=cell,
+            session=session,
+            user_or_token=user_or_token,
+            target_id=target_id,
+            normalized_url=normalized_url,
+            active_client=active_client,
         )
 
     curl_cmd = _build_curl_cmd(
@@ -488,7 +541,7 @@ def _execute_cell(
     user_or_token = None if role == "anon" else session.accounts.get(role)
 
     if not has_path_params:
-        cell_secret = target_obj.secret if target_obj is not None else ""
+        cell_secret = ""
         resolved_path = _resolve_path(cell["route"])
         resp = send(
             token=user_or_token,
