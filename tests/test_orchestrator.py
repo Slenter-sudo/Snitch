@@ -2,7 +2,10 @@
 timeouts become UNKNOWN, and the demo app still gives exactly 1 breach."""
 
 import asyncio
+import os
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 import pytest
@@ -17,8 +20,11 @@ from engine.orchestrator import (
     run_cells_sync,
     unknown_result,
 )
+from extractor.parser import extract_from_repo
 from provisioner.core import provision
-from target_app.main import ADMIN_EMAIL, ADMIN_PASSWORD, app, reset_state
+from target_app.main import ADMIN_EMAIL, ADMIN_PASSWORD, USERS, app, reset_state
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def make_cell(i, method="GET", obj="Invoice"):
@@ -116,9 +122,33 @@ def test_timeout_and_crash_give_unknown_never_safe():
     assert results[0]["breach"] is False
 
 
-def test_bad_limit_is_rejected():
+def test_bad_limits_are_rejected():
     with pytest.raises(ValueError):
         run_cells_sync([make_cell(0)], lambda c: None, max_concurrency=0)
+    with pytest.raises(ValueError):
+        run_cells_sync([make_cell(0)], lambda c: None, cell_timeout=0)
+
+
+def test_unknown_cells_are_explained_on_stderr(capsys):
+    async def execute(cell):
+        raise KeyError("owner")
+
+    run_cells_sync([make_cell(0)], execute)
+    err = capsys.readouterr().err
+    assert "GET /invoices/{id} as other is UNKNOWN (KeyError: 'owner')" in err
+
+
+def test_timed_out_thread_finishes_before_run_returns():
+    finished = threading.Event()
+
+    def work(cell):
+        time.sleep(0.3)
+        finished.set()
+        return fake_result(cell)
+
+    results = run_blocking_cells([make_cell(0)], work, cell_timeout=0.05)
+    assert results[0]["status"] == "UNKNOWN"
+    assert finished.is_set()  # so run_engine can safely close the HTTP client afterwards
 
 
 def test_blocking_cells_run_in_parallel_threads_and_time_out_as_unknown():
@@ -133,7 +163,7 @@ def test_blocking_cells_run_in_parallel_threads_and_time_out_as_unknown():
     elapsed = time.perf_counter() - start
     assert results[0]["status"] == "UNKNOWN"
     assert all(r["status"] == "SAFE" for r in results[1:])
-    assert elapsed < 0.9  # 100 x 0.02 s one by one would be 2 s; did not wait for a0
+    assert elapsed < 1.6  # 100 x 0.02 s one by one would be 2 s + 1 s for a0
 
 
 # --- async_send ----------------------------------------------------------------------
@@ -173,6 +203,11 @@ def test_async_send_timeout_gives_no_status():
 # --- the demo app, for real (in-process, no server needed) ---------------------------
 
 
+def demo_facts(tmp_path):
+    """facts.json of the real demo app (target_app/main.py), never the built-in mock."""
+    return extract_from_repo(ROOT, output_file=str(tmp_path / "facts.json"))
+
+
 def scan_with_engine(tmp_path, max_concurrency):
     """Full run_engine() scan of the demo app (cells built from its facts.json)."""
     reset_state()
@@ -180,6 +215,7 @@ def scan_with_engine(tmp_path, max_concurrency):
         return run_engine(
             output_file=str(tmp_path / f"results-{max_concurrency}.json"),
             client=client,
+            facts=demo_facts(tmp_path),
             admin_email=ADMIN_EMAIL,
             admin_password=ADMIN_PASSWORD,
             max_concurrency=max_concurrency,
@@ -192,11 +228,12 @@ def verdicts(results):
 
 def test_parallel_engine_gives_same_verdicts_as_one_by_one(tmp_path, monkeypatch):
     monkeypatch.delenv("FIXED", raising=False)
-    monkeypatch.chdir(tmp_path)
     one_by_one = scan_with_engine(tmp_path, max_concurrency=1)
     parallel = scan_with_engine(tmp_path, max_concurrency=50)
     assert verdicts(parallel) == verdicts(one_by_one)
 
+    routes = {r["route"] for r in parallel}
+    assert routes == {"/invoices/{id}", "/users/{user_id}/role", "/admin/users"}  # the real app
     breaches = [(r["route"], r["role"]) for r in parallel if r["breach"]]
     # The planted BOLA (other reads owner's invoice) and BFLA (other makes itself admin).
     assert breaches == [("/invoices/{id}", "other"), ("/users/{user_id}/role", "other")]
@@ -204,13 +241,11 @@ def test_parallel_engine_gives_same_verdicts_as_one_by_one(tmp_path, monkeypatch
 
 def test_fixed_demo_app_gives_no_breach(tmp_path, monkeypatch):
     monkeypatch.setenv("FIXED", "1")
-    monkeypatch.chdir(tmp_path)
     assert not any(r["breach"] for r in scan_with_engine(tmp_path, max_concurrency=50))
 
 
 def test_write_as_other_uses_a_fresh_user(tmp_path, monkeypatch):
     monkeypatch.delenv("FIXED", raising=False)
-    monkeypatch.chdir(tmp_path)
     reset_state()
     seen_tokens = []
     real_send = engine_core.send
@@ -222,7 +257,7 @@ def test_write_as_other_uses_a_fresh_user(tmp_path, monkeypatch):
 
     monkeypatch.setattr(engine_core, "send", spy_send)
     with TestClient(app) as client:
-        run_engine(output_file=str(tmp_path / "r.json"), client=client,
+        run_engine(output_file=str(tmp_path / "r.json"), client=client, facts=demo_facts(tmp_path),
                    admin_email=ADMIN_EMAIL, admin_password=ADMIN_PASSWORD)
     other_delete = [e for e in seen_tokens if e and "-other-" in e]
     assert len(other_delete) == 1  # a throw-away "other-xxxxxx" user, not userB
@@ -252,3 +287,36 @@ def test_hundreds_of_real_requests_all_come_back(monkeypatch):
     assert len(results) == 300
     assert all(r["http_status"] == 200 for r in results)
     assert sum(r["breach"] for r in results) == 150  # every "other" read leaks the secret
+
+
+def test_role_cell_creates_only_one_fresh_user(tmp_path, monkeypatch):
+    monkeypatch.delenv("FIXED", raising=False)
+    signups = []
+    real_fresh_user = engine_core.fresh_user
+
+    def counting_fresh_user(*args, **kwargs):
+        account = real_fresh_user(*args, **kwargs)
+        signups.append(account.email)
+        return account
+
+    monkeypatch.setattr(engine_core, "fresh_user", counting_fresh_user)
+    reset_state()
+    with TestClient(app) as client:
+        run_engine(output_file=str(tmp_path / "r.json"), client=client, facts=demo_facts(tmp_path),
+                   admin_email=ADMIN_EMAIL, admin_password=ADMIN_PASSWORD)
+    # DELETE invoice as other: 1, role change as other: 1, role change as admin (target): 1.
+    assert len(signups) == 3
+
+
+def test_demo_app_survives_parallel_signups():
+    reset_state()
+    client = TestClient(app)
+
+    def signup(i):
+        return client.post("/signup", json={"email": f"p{i}@test.local", "password": "pw"})
+
+    with ThreadPoolExecutor(max_workers=50) as pool:
+        replies = list(pool.map(signup, range(300)))
+    assert all(r.status_code == 200 for r in replies)
+    assert len({r.json()["id"] for r in replies}) == 300  # no two users got the same id
+    assert len(USERS) == 301  # + the admin

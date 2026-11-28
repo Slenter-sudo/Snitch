@@ -25,6 +25,7 @@ Data lives in memory and is lost when the app stops.
 import hashlib
 import os
 import secrets
+import threading
 
 from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel
@@ -57,6 +58,9 @@ PASSWORD_HASHES: dict[int, str] = {}
 INVOICES: dict[int, Invoice] = {}
 TOKENS: dict[str, int] = {}
 _counters = {"user": 1, "invoice": 1}
+# uvicorn runs these routes in several threads at once (Snitch scans in parallel),
+# so every change to the dicts above, and every loop over them, takes this lock.
+_LOCK = threading.RLock()
 
 VALID_ROLES = ("user", "admin")
 
@@ -82,22 +86,29 @@ def _hash(password: str) -> str:
 
 
 def _create_user(email: str, password: str, role: str = "user") -> User:
-    user = User(id=_counters["user"], email=email, role=role)
-    USERS[user.id] = user
-    PASSWORD_HASHES[user.id] = _hash(password)
-    _counters["user"] += 1
-    return user
+    with _LOCK:
+        user = User(id=_counters["user"], email=email, role=role)
+        USERS[user.id] = user
+        PASSWORD_HASHES[user.id] = _hash(password)
+        _counters["user"] += 1
+        return user
 
 
 def _create_invoice(owner_id: int, amount: float, note: str) -> Invoice:
-    invoice = Invoice(id=_counters["invoice"], owner_id=owner_id, amount=amount, note=note)
-    INVOICES[invoice.id] = invoice
-    _counters["invoice"] += 1
-    return invoice
+    with _LOCK:
+        invoice = Invoice(id=_counters["invoice"], owner_id=owner_id, amount=amount, note=note)
+        INVOICES[invoice.id] = invoice
+        _counters["invoice"] += 1
+        return invoice
 
 
 def reset_state() -> None:
     """Clear all data and re-create the demo admin (and the story users if SEED_DEMO=1)."""
+    with _LOCK:
+        _reset_state_locked()
+
+
+def _reset_state_locked() -> None:
     USERS.clear()
     PASSWORD_HASHES.clear()
     INVOICES.clear()
@@ -156,18 +167,20 @@ def require_admin(user: User = Depends(get_current_user)) -> User:
 # --- routes -----------------------------------------------------------------
 @app.post("/signup")
 def signup(body: SignupBody) -> User:
-    if any(u.email == body.email for u in USERS.values()):
-        raise HTTPException(status_code=409, detail="Email already registered")
-    return _create_user(body.email, body.password)
+    with _LOCK:
+        if any(u.email == body.email for u in USERS.values()):
+            raise HTTPException(status_code=409, detail="Email already registered")
+        return _create_user(body.email, body.password)
 
 
 @app.post("/login")
 def login(body: LoginBody) -> dict[str, str]:
-    for user in USERS.values():
-        if user.email == body.email and PASSWORD_HASHES[user.id] == _hash(body.password):
-            token = secrets.token_hex(16)
-            TOKENS[token] = user.id
-            return {"token": token}
+    with _LOCK:
+        for user in USERS.values():
+            if user.email == body.email and PASSWORD_HASHES[user.id] == _hash(body.password):
+                token = secrets.token_hex(16)
+                TOKENS[token] = user.id
+                return {"token": token}
     raise HTTPException(status_code=401, detail="Wrong email or password")
 
 
@@ -195,7 +208,8 @@ def delete_invoice(id: int, user: User = Depends(get_current_user)) -> dict[str,
     # Correct check (kept on purpose, so this cell stays safe).
     if user.role != "admin" and invoice.owner_id != user.id:
         raise HTTPException(status_code=403, detail="Not allowed")
-    del INVOICES[id]
+    with _LOCK:
+        INVOICES.pop(id, None)
     return {"deleted": id}
 
 
@@ -216,4 +230,5 @@ def update_role(user_id: int, body: RoleBody, user: User = Depends(get_current_u
 @app.get("/admin/users")
 def list_users(admin: User = Depends(require_admin)) -> list[User]:
     """Done right: the require_admin guard blocks everyone except admins."""
-    return list(USERS.values())
+    with _LOCK:
+        return list(USERS.values())

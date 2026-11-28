@@ -1,7 +1,7 @@
 import json
 import os
-import re
 import sys
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from dataclasses import replace
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -10,6 +10,8 @@ import httpx
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from engine.http_utils import _extract_auth_headers, _resolve_path
+from engine.orchestrator import DEFAULT_CELL_TIMEOUT, run_blocking_cells, unknown_result
 from extractor.parser import extract_from_repo
 from inference.agent import derive_action_name
 from oracle.verdict import verdict
@@ -236,30 +238,6 @@ def _candidate_urls(normalized_url: str) -> list[str]:
     return [normalized_url, ipv4_url] if ipv4_url != normalized_url else [normalized_url]
 
 
-def _extract_auth_headers(token_or_user: Any) -> dict[str, str]:
-    """Build Authorization header from a raw token, 'Bearer ...' string, Account, or None."""
-    if token_or_user is None:
-        return {}
-    raw = getattr(token_or_user, "token", token_or_user)
-    if not isinstance(raw, str):
-        return {}
-    cleaned = raw.strip()
-    if not cleaned:
-        return {}
-    if cleaned.lower().startswith("bearer "):
-        return {"Authorization": cleaned}
-    return {"Authorization": f"Bearer {cleaned}"}
-
-
-def _resolve_path(path: str, object_id: Any = None) -> str:
-    """Substitute route template placeholders like '{id}' using object_id or PlantedObject.id."""
-    resolved = path
-    if object_id is not None:
-        raw_id = getattr(object_id, "id", object_id)
-        resolved = re.sub(r"\{[^{}]+\}", str(raw_id), resolved)
-    return resolved if resolved.startswith("/") else f"/{resolved}"
-
-
 def send(
     token: Any,
     method: str,
@@ -340,6 +318,11 @@ def evaluate_cell(
     }
 
 
+def _no_cookie_jar() -> CookieJar:
+    """A cookie jar that refuses to store any cookie."""
+    return CookieJar(policy=DefaultCookiePolicy(allowed_domains=[]))
+
+
 def _open_target_session(
     normalized_url: str,
     admin_email: str | None = None,
@@ -347,7 +330,12 @@ def _open_target_session(
 ) -> tuple[httpx.Client, Any]:
     """Connect to the running target HTTP server (trying 127.0.0.1 for localhost) or fail loudly."""
     for candidate_url in _candidate_urls(normalized_url):
-        network_client = httpx.Client(base_url=candidate_url, timeout=10)
+        # 50 cells share this client from parallel threads. Snitch logs in with
+        # Bearer tokens, so the client never keeps cookies: a shared cookie jar would
+        # mix up the owner / other / admin sessions.
+        network_client = httpx.Client(
+            base_url=candidate_url, timeout=10, cookies=_no_cookie_jar()
+        )
         try:
             session = provision(
                 network_client,
@@ -579,6 +567,11 @@ def _execute_role_bfla_cell(
     return resp, object_changed, curl_cmd, ""
 
 
+def _is_role_bfla_cell(cell: dict[str, Any]) -> bool:
+    """True for role-change cells (e.g. PUT /users/{user_id}/role)."""
+    return cell.get("action") == "update_role" or cell["route"].rstrip("/").endswith("/role")
+
+
 def _execute_cell(
     cell: dict[str, Any],
     session: Any,
@@ -593,11 +586,7 @@ def _execute_cell(
         return {"status": None, "body": ""}, False, "", ""
 
     has_path_params = "{" in cell["route"]
-    is_role_bfla = (
-        cell.get("action") == "update_role"
-        or cell["route"].rstrip("/").endswith("/role")
-    )
-    if is_role_bfla:
+    if _is_role_bfla_cell(cell):
         return _execute_role_bfla_cell(
             cell,
             session,
@@ -685,6 +674,7 @@ def run_engine(
     facts_file: str | None = None,
     facts: dict[str, Any] | None = None,
     max_concurrency: int = 50,
+    cell_timeout: float = DEFAULT_CELL_TIMEOUT,
 ) -> list[dict[str, Any]]:
     """Provision users + secret, build cells from facts.json, send live HTTP requests, and write results.json."""
     print("Initialization of core")
@@ -717,12 +707,13 @@ def run_engine(
             facts=facts,
             facts_file=facts_file,
         )
-        # Imported here because engine.orchestrator imports helpers from this module.
-        from engine.orchestrator import run_blocking_cells, unknown_result
-
         def run_one_cell(cell: dict[str, Any]) -> dict[str, Any]:
             cell_session = session
-            if is_write_method(cell["method"]) and cell["role"] == "other":
+            if (
+                is_write_method(cell["method"])
+                and cell["role"] == "other"
+                and not _is_role_bfla_cell(cell)  # those create their own throw-away user
+            ):
                 # Each write gets its own throw-away user, so side effects don't leak.
                 actor = _create_isolated_user(active_client, session, "other")
                 if actor is None:
@@ -741,7 +732,9 @@ def run_engine(
             )
 
         # All cells in parallel (max 50 at once), reads first, then writes.
-        results = run_blocking_cells(cells, run_one_cell, max_concurrency=max_concurrency)
+        results = run_blocking_cells(
+            cells, run_one_cell, max_concurrency=max_concurrency, cell_timeout=cell_timeout
+        )
     finally:
         if owned_client is not None:
             owned_client.close()

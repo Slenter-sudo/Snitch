@@ -16,13 +16,14 @@ The engine gives each write cell its own fresh user.
 """
 
 import asyncio
+import sys
 from collections.abc import Awaitable, Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import httpx
 
-from engine.core import _extract_auth_headers, _resolve_path
+from engine.http_utils import _extract_auth_headers, _resolve_path
 from provisioner.core import is_write_cell
 
 DEFAULT_MAX_CONCURRENCY = 50
@@ -76,6 +77,17 @@ def unknown_result(cell: Cell) -> Result:
     }
 
 
+def _check_limits(max_concurrency: int, cell_timeout: float) -> None:
+    if max_concurrency < 1:
+        raise ValueError("max_concurrency must be at least 1")
+    if cell_timeout <= 0:
+        raise ValueError("cell_timeout must be more than 0 seconds")
+
+
+def _describe(cell: Cell) -> str:
+    return f"{str(cell.get('method', '')).upper()} {cell.get('route')} as {cell.get('role')}"
+
+
 def _write_group_key(cell: Cell) -> Any:
     """Writes with the same key run one after another (they hit the same object)."""
     return cell.get("object")
@@ -89,9 +101,7 @@ async def run_cells(
     cell_timeout: float = DEFAULT_CELL_TIMEOUT,
 ) -> list[Result]:
     """Run all cells (reads first, then writes) and return results in the input order."""
-    if max_concurrency < 1:
-        raise ValueError("max_concurrency must be at least 1")
-
+    _check_limits(max_concurrency, cell_timeout)
     cells = list(cells)
     results: list[Result | None] = [None] * len(cells)
     limit = asyncio.Semaphore(max_concurrency)
@@ -101,7 +111,13 @@ async def run_cells(
         async with limit:
             try:
                 results[idx] = await asyncio.wait_for(execute(cell), timeout=cell_timeout)
-            except Exception:  # timeout, network error, bug in execute: never SAFE
+            except Exception as exc:  # timeout, network error, bug in execute: never SAFE
+                reason = (
+                    f"timed out after {cell_timeout:g} s"
+                    if isinstance(exc, asyncio.TimeoutError)
+                    else f"{type(exc).__name__}: {exc}"
+                )
+                print(f"Warning: {_describe(cell)} is UNKNOWN ({reason})", file=sys.stderr)
                 results[idx] = unknown_result(cell)
 
     async def run_in_order(indexes: list[int]) -> None:
@@ -137,8 +153,7 @@ def run_blocking_cells(
     The engine's cell code uses the blocking httpx.Client, so each cell task runs it
     in a worker thread. There are as many threads as the concurrency limit (50).
     """
-    if max_concurrency < 1:
-        raise ValueError("max_concurrency must be at least 1")
+    _check_limits(max_concurrency, cell_timeout)
     pool = ThreadPoolExecutor(max_workers=max_concurrency, thread_name_prefix="snitch-cell")
 
     async def execute(cell: Cell) -> Result:
@@ -149,5 +164,7 @@ def run_blocking_cells(
             cells, execute, max_concurrency=max_concurrency, cell_timeout=cell_timeout
         )
     finally:
-        # A timed-out cell may still be waiting on the network; do not block on it.
-        pool.shutdown(wait=False, cancel_futures=True)
+        # A timed-out cell can still be waiting on the network in its thread. Wait for it
+        # (the HTTP client's own timeout bounds this), so the caller never closes the
+        # client while a thread is still using it.
+        pool.shutdown(wait=True, cancel_futures=True)
