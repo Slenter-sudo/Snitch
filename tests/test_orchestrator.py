@@ -320,3 +320,60 @@ def test_demo_app_survives_parallel_signups():
     assert all(r.status_code == 200 for r in replies)
     assert len({r.json()["id"] for r in replies}) == 300  # no two users got the same id
     assert len(USERS) == 301  # + the admin
+
+
+def test_full_chain_inference_orchestrator_oracle_on_demo_repo(tmp_path, monkeypatch):
+    """Card 5: facts -> intended_matrix -> orchestrator -> oracle -> complete results.json."""
+    from inference.agent import infer_intended_matrix
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("SNITCH_LLM_API_KEY", raising=False)
+
+    def run_full_chain(suffix: str) -> list[dict]:
+        reset_state()
+        facts_path = tmp_path / f"facts-{suffix}.json"
+        matrix_path = tmp_path / f"intended_matrix-{suffix}.json"
+        results_path = tmp_path / f"results-{suffix}.json"
+
+        extract_from_repo(ROOT, output_file=str(facts_path))
+        infer_intended_matrix(str(facts_path), output_file=str(matrix_path))
+
+        with TestClient(app) as client:
+            return run_engine(
+                output_file=str(results_path),
+                client=client,
+                admin_email=ADMIN_EMAIL,
+                admin_password=ADMIN_PASSWORD,
+                facts_file=str(facts_path),
+                matrix_file=str(matrix_path),
+            )
+
+    monkeypatch.delenv("FIXED", raising=False)
+    vuln_results = run_full_chain("vuln")
+    assert len(vuln_results) == 20
+    assert all(r["status"] in {"BREACH", "SAFE"} for r in vuln_results)
+
+    breaches = {(r["method"], r["route"], r["role"]) for r in vuln_results if r["breach"]}
+    assert breaches == {
+        ("GET", "/invoices/{id}", "other"),
+        ("PUT", "/users/{user_id}/role", "owner"),
+        ("PUT", "/users/{user_id}/role", "other"),
+    }
+    bola_cell = next(
+        r for r in vuln_results if (r["method"], r["route"], r["role"]) == ("GET", "/invoices/{id}", "other")
+    )
+    assert bola_cell["secret_found"] is True
+
+    post_cells = [r for r in vuln_results if r["method"] == "POST" and r["route"] == "/invoices"]
+    assert len(post_cells) == 4
+    assert all(r["status"] == "SAFE" for r in post_cells)
+
+    delete_cells = [r for r in vuln_results if r["method"] == "DELETE" and r["route"] == "/invoices/{id}"]
+    assert len(delete_cells) == 4
+    assert all(r["status"] == "SAFE" for r in delete_cells)
+
+    monkeypatch.setenv("FIXED", "1")
+    fixed_results = run_full_chain("fixed")
+    assert len(fixed_results) == 20
+    assert all(r["status"] == "SAFE" for r in fixed_results)
+    assert not any(r["breach"] for r in fixed_results)
