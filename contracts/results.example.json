@@ -53,6 +53,7 @@
         "http_status": null,
         "secret_found": false,
         "breach": false,
+        "unknown_reason": "no admin account: pass --admin-email and --admin-password",
         "poc": {"curl": "", "response": "", "fix": "" }
     },
     {

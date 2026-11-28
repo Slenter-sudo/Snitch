@@ -151,3 +151,20 @@ def test_route_with_no_planned_cells_is_listed_as_unmapped(tmp_path, demo_facts,
     assert unmapped[("POST", "/invoices")] == "no cells were planned for this route"
     in_grid = {(r["method"], r["route"]) for r in results}
     assert in_grid | set(unmapped) == route_keys(demo_facts)
+
+
+def test_failed_throwaway_user_is_explained(tmp_path, demo_facts, monkeypatch):
+    """If the app stops creating users mid-scan, the grey cells say so (not "no answer")."""
+    import engine.core as engine_core
+
+    monkeypatch.delenv("FIXED", raising=False)
+    monkeypatch.setattr(engine_core, "_create_isolated_user", lambda *a, **k: None)
+    results, _ = scan(tmp_path, demo_facts)
+    by_key = {(r["method"], r["route"], r["role"]): r for r in results}
+
+    for role in ("owner", "other", "admin"):
+        cell = by_key[("PUT", "/users/{user_id}/role", role)]
+        assert cell["status"] == "UNKNOWN"
+        assert cell["unknown_reason"] == "could not create a throw-away user for this role change"
+    delete_other = by_key[("DELETE", "/invoices/{id}", "other")]
+    assert delete_other["unknown_reason"] == "could not create a throw-away user for this write"

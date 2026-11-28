@@ -587,6 +587,15 @@ def _verify_role_change_via_get(
     return None
 
 
+def _no_throwaway_user() -> dict[str, Any]:
+    """Response stand-in when a role-change cell could not get its throw-away user."""
+    return {
+        "status": None,
+        "body": "",
+        "unknown_reason": "could not create a throw-away user for this role change",
+    }
+
+
 def _execute_role_bfla_cell(
     cell: dict[str, Any],
     session: Any,
@@ -601,20 +610,20 @@ def _execute_role_bfla_cell(
     if role in ("other", "owner"):
         actor = _create_isolated_user(active_client, session, role)
         if actor is None:
-            return {"status": None, "body": ""}, False, "", ""
+            return _no_throwaway_user(), False, "", ""
         user_or_token = actor
         target_id = actor.user_id
     elif role == "admin":
         user_or_token = session.accounts.get("admin")
         target_acc = _create_isolated_user(active_client, session, "other")
         if target_acc is None:
-            return {"status": None, "body": ""}, False, "", ""
+            return _no_throwaway_user(), False, "", ""
         target_id = target_acc.user_id
     else:
         user_or_token = None
         target_acc = _create_isolated_user(active_client, session, "other")
         if target_acc is None:
-            return {"status": None, "body": ""}, False, "", ""
+            return _no_throwaway_user(), False, "", ""
         target_id = target_acc.user_id
 
     payload = {"role": "admin"}
@@ -1018,7 +1027,7 @@ def run_engine(
                 all_cells=cells,
                 facts=loaded_facts,
             )
-            return evaluate_cell(
+            result = evaluate_cell(
                 cell=cell,
                 http_status=resp["status"],
                 response_body=resp["body"],
@@ -1026,6 +1035,9 @@ def run_engine(
                 curl_cmd=curl_cmd,
                 object_changed=object_changed,
             )
+            if result["status"] == "UNKNOWN" and resp.get("unknown_reason"):
+                result["unknown_reason"] = resp["unknown_reason"]
+            return result
 
         # All cells in parallel (max 50 at once), reads first, then writes.
         results = run_blocking_cells(
