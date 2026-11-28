@@ -1,0 +1,18 @@
+{
+  "tested": 19,
+  "unknown": 1,
+  "breaches": 3,
+  "unmapped_count": 2,
+  "unmapped": [
+    {
+      "method": "POST",
+      "route": "/signup",
+      "reason": "sign-up / login route (Snitch uses it to create the test users)"
+    },
+    {
+      "method": "GET",
+      "route": "/health",
+      "reason": "not linked to any object, so there is nothing to own or protect"
+    }
+  ]
+}

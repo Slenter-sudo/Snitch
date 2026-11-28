@@ -5,12 +5,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SAMPLE = ROOT / "viewer" / "results.sample.json"
+SAMPLE_COVERAGE = ROOT / "viewer" / "coverage.sample.json"
 CONTRACT_EXAMPLE = ROOT / "contracts" / "results.example.json"
 
 FIELDS = {
     "object", "action", "route", "method", "role", "intended",
     "status", "http_status", "secret_found", "breach", "poc",
 }
+OPTIONAL_FIELDS = {"unknown_reason", "reason", "confidence"}
 
 
 def load(path):
@@ -21,8 +23,25 @@ def test_sample_has_same_fields_as_contract():
     contract_fields = set(load(CONTRACT_EXAMPLE)[0])
     assert contract_fields == FIELDS
     for cell in load(SAMPLE):
-        assert set(cell) == FIELDS
+        assert FIELDS <= set(cell) <= FIELDS | OPTIONAL_FIELDS
         assert set(cell["poc"]) == {"curl", "response", "fix"}
+
+
+def test_every_grey_sample_cell_says_why():
+    for cell in load(SAMPLE):
+        if cell["status"] == "UNKNOWN":
+            assert cell["unknown_reason"].strip()
+
+
+def test_sample_coverage_matches_sample_results():
+    cells = load(SAMPLE)
+    cov = load(SAMPLE_COVERAGE)
+    assert cov["tested"] == sum(c["status"] in ("SAFE", "BREACH") for c in cells)
+    assert cov["breaches"] == sum(c["status"] == "BREACH" for c in cells)
+    assert cov["unknown"] == sum(c["status"] == "UNKNOWN" for c in cells)
+    assert cov["unmapped_count"] == len(cov["unmapped"])
+    for item in cov["unmapped"]:
+        assert set(item) == {"method", "route", "reason"}
 
 
 def test_sample_values_are_valid():

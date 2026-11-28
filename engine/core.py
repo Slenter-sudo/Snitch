@@ -12,6 +12,15 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+from engine.coverage import (
+    build_coverage,
+    coverage_line,
+    coverage_path_for,
+    missing_object_reason,
+    missing_role_reason,
+    with_unknown_reason,
+    write_coverage_json,
+)
 from engine.http_utils import _extract_auth_headers, _resolve_path
 from engine.orchestrator import DEFAULT_CELL_TIMEOUT, run_blocking_cells, unknown_result
 from extractor.parser import extract_from_repo
@@ -959,9 +968,20 @@ def run_engine(
         }
 
         def run_one_cell(cell: dict[str, Any]) -> dict[str, Any]:
+            return with_unknown_reason(cell, test_one_cell(cell))
+
+        def test_one_cell(cell: dict[str, Any]) -> dict[str, Any]:
             cell_session = session
             method = str(cell.get("method", "")).upper()
             obj_name = str(cell.get("object") or "")
+            if not session.has_role(cell["role"]):
+                return unknown_result(cell, missing_role_reason(cell["role"]))
+            if (
+                "{" in str(cell.get("route", ""))
+                and not _is_role_bfla_cell(cell)
+                and obj_name not in session.objects
+            ):
+                return unknown_result(cell, missing_object_reason(obj_name or "object"))
             last_delete_cell = last_delete_by_object.get(obj_name)
             if (
                 last_delete_cell is not None
@@ -976,7 +996,9 @@ def run_engine(
                     obj_name, active_client, session, cells, loaded_facts
                 )
                 if fresh_obj is None:
-                    return unknown_result(cell)
+                    return unknown_result(
+                        cell, f"could not create a separate {obj_name} for this delete"
+                    )
                 cell_session = replace(session, objects={**session.objects, obj_name: fresh_obj})
             if (
                 is_write_method(method)
@@ -986,7 +1008,7 @@ def run_engine(
                 # Each write gets its own throw-away user, so side effects don't leak.
                 actor = _create_isolated_user(active_client, session, "other")
                 if actor is None:
-                    return unknown_result(cell)
+                    return unknown_result(cell, "could not create a throw-away user for this write")
                 cell_session = replace(cell_session, accounts={**cell_session.accounts, "other": actor})
             resp, object_changed, curl_cmd, cell_secret = _execute_cell(
                 cell,
@@ -1020,8 +1042,13 @@ def run_engine(
     with open(output_file, "w", encoding="utf-8") as f:
         json.dump(results, f, indent=4, ensure_ascii=False)
 
+    coverage = build_coverage(loaded_facts, results)
+    write_coverage_json(coverage, coverage_path_for(output_file))
     breaches = sum(1 for item in results if item["breach"])
     print(f"The {output_file} file records {len(results)} cells ({breaches} BREACH)")
+    print(f"Coverage: {coverage_line(coverage)}")
+    for item in coverage["unmapped"]:
+        print(f"  unmapped: {item['method']} {item['route']} ({item['reason']})")
     print("Well done. Core is working")
     return results
 

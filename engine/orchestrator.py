@@ -60,8 +60,8 @@ async def async_send(
     return {"status": response.status_code, "body": response.text}
 
 
-def unknown_result(cell: Cell) -> Result:
-    """A results.json entry for a cell we could not test (timeout, crash)."""
+def unknown_result(cell: Cell, reason: str = "") -> Result:
+    """A results.json entry for a cell we could not test, with the reason why."""
     result: Result = {
         "object": cell.get("object"),
         "action": cell.get("action"),
@@ -75,6 +75,8 @@ def unknown_result(cell: Cell) -> Result:
         "breach": False,
         "poc": {"curl": "", "response": "", "fix": ""},
     }
+    if reason:
+        result["unknown_reason"] = reason
     if "reason" in cell:
         result["reason"] = cell["reason"]
     if "confidence" in cell:
@@ -123,7 +125,7 @@ async def run_cells(
                     else f"{type(exc).__name__}: {exc}"
                 )
                 print(f"Warning: {_describe(cell)} is UNKNOWN ({reason})", file=sys.stderr)
-                results[idx] = unknown_result(cell)
+                results[idx] = unknown_result(cell, reason)
 
     async def run_in_order(indexes: list[int]) -> None:
         for idx in indexes:
@@ -138,7 +140,10 @@ async def run_cells(
             write_groups.setdefault(_write_group_key(c), []).append(i)
     await asyncio.gather(*(run_in_order(group) for group in write_groups.values()))
 
-    return [r if r is not None else unknown_result(cells[i]) for i, r in enumerate(results)]
+    return [
+        r if r is not None else unknown_result(cells[i], "the cell was never run")
+        for i, r in enumerate(results)
+    ]
 
 
 def run_cells_sync(cells: Iterable[Cell], execute: Executor, **kwargs: Any) -> list[Result]:
