@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from extractor.parser import extract_from_repo
+from extractor.parser import extract_from_repo, extract_models
 from inference import (
     DEFAULT_MODEL,
     LOW_CONFIDENCE_THRESHOLD,
@@ -16,6 +16,7 @@ from inference import (
     infer_intended_matrix,
     infer_intended_matrix_heuristic,
     is_low_confidence,
+    validate_intended_matrix,
 )
 from inference.agent import _expected_object_routes
 
@@ -416,3 +417,53 @@ def test_inference_flags_low_confidence_cells_with_verify_tag(
     assert is_low_confidence(admin_read)
     assert admin_read["reason"] == f"{VERIFY_TAG} Uncertain whether admin may view user invoices."
     assert len(get_low_confidence_cells(parsed)) == 2
+
+
+def test_extractor_recognizes_author_id_and_validation_caps_llm_confidence() -> None:
+    class Comment:
+        id: int
+        author_id: int
+        body: str
+
+    extracted = extract_models([Comment])
+    assert extracted == [
+        {
+            "name": "Comment",
+            "fields": ["id", "author_id", "body"],
+            "ownership_field": "author_id",
+        }
+    ]
+
+    facts = {
+        "models": extracted,
+        "routes": [
+            {
+                "route": "/comments/{id}",
+                "method": "GET",
+                "object": "Comment",
+                "path_params": ["id"],
+                "requires_auth": True,
+                "guards": ["get_current_user"],
+                "ownership_field": "author_id",
+            }
+        ],
+    }
+
+    overconfident_llm_cells = [
+        {
+            "object": "Comment",
+            "action": "read",
+            "route": "/comments/{id}",
+            "method": "GET",
+            "role": role,
+            "intended": "DENY" if role in ("other", "anon") else "ALLOW",
+            "reason": "Comment has author_id.",
+            "confidence": 0.96,
+        }
+        for role in ROLES
+    ]
+    validated = validate_intended_matrix(overconfident_llm_cells, facts=facts)
+    other_read = next(c for c in validated if c["role"] == "other")
+    assert other_read["confidence"] == 0.60
+    assert other_read["confidence"] < LOW_CONFIDENCE_THRESHOLD
+    assert other_read["reason"].startswith(VERIFY_TAG)

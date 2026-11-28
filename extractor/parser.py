@@ -12,7 +12,14 @@ from fastapi import Depends, FastAPI
 from fastapi.routing import APIRoute
 from pydantic import BaseModel
 
-OWNERSHIP_FIELD_CANDIDATES = ("owner_id", "user_id", "tenant_id")
+OWNERSHIP_FIELD_CANDIDATES = (
+    "owner_id",
+    "user_id",
+    "tenant_id",
+    "author_id",
+    "creator_id",
+    "created_by",
+)
 HTTP_METHOD_ORDER = {"GET": 0, "POST": 1, "PUT": 2, "PATCH": 3, "DELETE": 4}
 IGNORED_HTTP_METHODS = {"HEAD", "OPTIONS"}
 ROUTE_DECORATOR_METHODS = {"get": "GET", "post": "POST", "put": "PUT", "patch": "PATCH", "delete": "DELETE"}

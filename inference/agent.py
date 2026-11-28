@@ -418,6 +418,28 @@ def validate_intended_matrix(
         }
         if unexpected:
             raise InferenceError(f"Intended matrix contains unexpected rows: {sorted(unexpected)}")
+        row_by_key = {(row["object"], row["action"]): row for row in expected_rows}
+        for cell in normalized:
+            row = row_by_key.get((cell["object"], cell["action"]))
+            if row is None:
+                continue
+            cap: float | None = None
+            if row.get("ownership_parent") and cell["role"] in ("owner", "other"):
+                cap = 0.65 if cell["role"] == "owner" else 0.60
+            elif (
+                row.get("ownership_field") in AUTHOR_OWNERSHIP_FIELDS
+                and row.get("method") == "GET"
+                and cell["role"] == "other"
+            ):
+                cap = 0.60
+            if cap is not None:
+                cell["confidence"] = round(min(cell["confidence"], cap), 4)
+                if (
+                    cell["confidence"] < LOW_CONFIDENCE_THRESHOLD
+                    and "verify" not in cell["reason"].lower()
+                ):
+                    cell["reason"] = f"{VERIFY_TAG} {cell['reason']}"
+
         normalized.sort(
             key=lambda c: (
                 row_order[(c["object"], c["action"])],

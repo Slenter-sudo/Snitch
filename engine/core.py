@@ -10,10 +10,24 @@ import httpx
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from extractor.parser import extract_from_repo
+from inference.agent import derive_action_name
 from oracle.verdict import verdict
-from provisioner.core import ProvisionError, provision, write_cells_last, write_seed_json
+from provisioner.core import ProvisionError, fresh_user, provision, write_cells_last, write_seed_json
 
 WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+def _is_admin_or_bfla_route(route_entry: dict[str, Any], action: str) -> bool:
+    """Return True if a route without ownership_field looks like an admin or role-management route."""
+    route_path = str(route_entry.get("route", ""))
+    guards = [str(g).lower() for g in (route_entry.get("guards") or [])]
+    request_model = str(route_entry.get("request_model") or "").lower()
+    return (
+        any("admin" in g for g in guards)
+        or route_path.startswith("/admin")
+        or action == "update_role"
+        or "role" in request_model
+    )
 
 
 def build_cells_from_facts(
@@ -35,91 +49,145 @@ def build_cells_from_facts(
     cells: list[dict[str, Any]] = []
     for route_entry in facts.get("routes", []):
         obj_name = route_entry.get("object")
-        ownership_field = route_entry.get("ownership_field") or (
-            model_ownership.get(obj_name) if obj_name else None
-        )
-        path_params = route_entry.get("path_params") or []
-        if not obj_name or not ownership_field or not path_params:
+        if not obj_name:
             continue
 
+        ownership_field = route_entry.get("ownership_field") or model_ownership.get(obj_name)
+        path_params = route_entry.get("path_params") or []
         route_path = route_entry["route"]
         method = str(route_entry.get("method", "")).upper()
         requires_auth = bool(route_entry.get("requires_auth", True))
+        action = derive_action_name(route_entry)
 
-        if method == "GET":
-            cells.append(
-                {
-                    "object": obj_name,
-                    "action": "read",
-                    "route": route_path,
-                    "method": "GET",
-                    "role": "owner",
-                    "intended": "ALLOW",
-                }
-            )
-            cells.append(
-                {
-                    "object": obj_name,
-                    "action": "read",
-                    "route": route_path,
-                    "method": "GET",
-                    "role": "other",
-                    "intended": "DENY",
-                }
-            )
-            if requires_auth:
+        if ownership_field and path_params:
+            if method == "GET":
                 cells.append(
                     {
                         "object": obj_name,
                         "action": "read",
                         "route": route_path,
                         "method": "GET",
-                        "role": "anon",
+                        "role": "owner",
+                        "intended": "ALLOW",
+                    }
+                )
+                cells.append(
+                    {
+                        "object": obj_name,
+                        "action": "read",
+                        "route": route_path,
+                        "method": "GET",
+                        "role": "other",
                         "intended": "DENY",
                     }
                 )
-        elif method == "DELETE":
-            cells.append(
-                {
-                    "object": obj_name,
-                    "action": "delete",
-                    "route": route_path,
-                    "method": "DELETE",
-                    "role": "other",
-                    "intended": "DENY",
-                }
-            )
-            cells.append(
-                {
-                    "object": obj_name,
-                    "action": "delete",
-                    "route": route_path,
-                    "method": "DELETE",
-                    "role": "admin",
-                    "intended": "ALLOW",
-                }
-            )
-        elif method in ("PUT", "PATCH"):
-            cells.append(
-                {
-                    "object": obj_name,
-                    "action": "update",
-                    "route": route_path,
-                    "method": method,
-                    "role": "other",
-                    "intended": "DENY",
-                }
-            )
-            cells.append(
-                {
-                    "object": obj_name,
-                    "action": "update",
-                    "route": route_path,
-                    "method": method,
-                    "role": "admin",
-                    "intended": "ALLOW",
-                }
-            )
+                if requires_auth:
+                    cells.append(
+                        {
+                            "object": obj_name,
+                            "action": "read",
+                            "route": route_path,
+                            "method": "GET",
+                            "role": "anon",
+                            "intended": "DENY",
+                        }
+                    )
+            elif method == "DELETE":
+                cells.append(
+                    {
+                        "object": obj_name,
+                        "action": "delete",
+                        "route": route_path,
+                        "method": "DELETE",
+                        "role": "other",
+                        "intended": "DENY",
+                    }
+                )
+                cells.append(
+                    {
+                        "object": obj_name,
+                        "action": "delete",
+                        "route": route_path,
+                        "method": "DELETE",
+                        "role": "admin",
+                        "intended": "ALLOW",
+                    }
+                )
+            elif method in ("PUT", "PATCH"):
+                cells.append(
+                    {
+                        "object": obj_name,
+                        "action": "update",
+                        "route": route_path,
+                        "method": method,
+                        "role": "other",
+                        "intended": "DENY",
+                    }
+                )
+                cells.append(
+                    {
+                        "object": obj_name,
+                        "action": "update",
+                        "route": route_path,
+                        "method": method,
+                        "role": "admin",
+                        "intended": "ALLOW",
+                    }
+                )
+        elif not ownership_field and _is_admin_or_bfla_route(route_entry, action):
+            if method == "GET":
+                cells.append(
+                    {
+                        "object": obj_name,
+                        "action": action,
+                        "route": route_path,
+                        "method": "GET",
+                        "role": "other",
+                        "intended": "DENY",
+                    }
+                )
+                cells.append(
+                    {
+                        "object": obj_name,
+                        "action": action,
+                        "route": route_path,
+                        "method": "GET",
+                        "role": "admin",
+                        "intended": "ALLOW",
+                    }
+                )
+                if requires_auth:
+                    cells.append(
+                        {
+                            "object": obj_name,
+                            "action": action,
+                            "route": route_path,
+                            "method": "GET",
+                            "role": "anon",
+                            "intended": "DENY",
+                        }
+                    )
+            elif method in ("PUT", "PATCH", "POST", "DELETE"):
+                cells.append(
+                    {
+                        "object": obj_name,
+                        "action": action,
+                        "route": route_path,
+                        "method": method,
+                        "role": "other",
+                        "intended": "DENY",
+                    }
+                )
+                cells.append(
+                    {
+                        "object": obj_name,
+                        "action": action,
+                        "route": route_path,
+                        "method": method,
+                        "role": "admin",
+                        "intended": "ALLOW",
+                    }
+                )
 
     return cells
 
@@ -299,6 +367,186 @@ def _open_target_session(
     )
 
 
+def _build_curl_cmd(
+    normalized_url: str,
+    resolved_path: str,
+    method: str,
+    role: str,
+    *,
+    has_auth: bool,
+    json_body: dict[str, Any] | None = None,
+) -> str:
+    """Format a reproducible curl command with placeholder auth tokens."""
+    auth_flag = f" -H 'Authorization: Bearer <{role}_token>'" if has_auth else ""
+    body_flag = (
+        f" -d '{json.dumps(json_body, separators=(',', ':'))}'"
+        if json_body is not None
+        else ""
+    )
+    return f"curl -X {method} {normalized_url}{resolved_path}{auth_flag}{body_flag}"
+
+
+def _pick_fresh_or_existing(
+    active_client: httpx.Client,
+    session: Any,
+    role: str,
+) -> Any:
+    """Create a throw-away user for isolated write tests, falling back to session account."""
+    try:
+        return fresh_user(active_client, session, role=role)
+    except ProvisionError:
+        return session.accounts.get(role)
+
+
+def _execute_role_bfla_cell(
+    cell: dict[str, Any],
+    session: Any,
+    normalized_url: str,
+    active_client: httpx.Client,
+) -> tuple[dict[str, Any], bool | None, str, str]:
+    """Execute a role-update BFLA cell with an isolated throw-away user."""
+    role = cell["role"]
+    method = cell["method"].upper()
+    fallback_acc = session.accounts.get(role)
+    fallback_other = session.accounts.get("other")
+
+    if role in ("other", "owner"):
+        actor = _pick_fresh_or_existing(active_client, session, role)
+        user_or_token = actor
+        target_id = (
+            actor.user_id
+            if actor is not None and actor.user_id is not None
+            else (fallback_acc.user_id if fallback_acc is not None else None)
+        )
+    elif role == "admin":
+        user_or_token = session.accounts.get("admin")
+        target_acc = _pick_fresh_or_existing(active_client, session, "other")
+        target_id = (
+            target_acc.user_id
+            if target_acc is not None and target_acc.user_id is not None
+            else (fallback_other.user_id if fallback_other is not None else None)
+        )
+    else:
+        user_or_token = None
+        target_id = fallback_other.user_id if fallback_other is not None else None
+
+    if target_id is None:
+        return {"status": None, "body": ""}, False, "", ""
+
+    payload = {"role": "admin"}
+    resolved_path = _resolve_path(cell["route"], object_id=target_id)
+    resp = send(
+        token=user_or_token,
+        method=method,
+        path=cell["route"],
+        object_id=target_id,
+        base_url=normalized_url,
+        client=active_client,
+        json=payload,
+    )
+    object_changed: bool | None = False
+    if is_write_method(method) and resp["status"] in (200, 201, 204):
+        try:
+            data = json.loads(resp["body"])
+        except (ValueError, TypeError):
+            data = None
+        object_changed = (
+            True if isinstance(data, dict) and data.get("role") == "admin" else None
+        )
+
+    curl_cmd = _build_curl_cmd(
+        normalized_url,
+        resolved_path,
+        method,
+        role,
+        has_auth=user_or_token is not None,
+        json_body=payload,
+    )
+    return resp, object_changed, curl_cmd, ""
+
+
+def _execute_cell(
+    cell: dict[str, Any],
+    session: Any,
+    normalized_url: str,
+    active_client: httpx.Client,
+) -> tuple[dict[str, Any], bool | None, str, str]:
+    """Execute one matrix cell against the target app and return response, change flag, curl, secret."""
+    role = cell["role"]
+    method = cell["method"].upper()
+    if not session.has_role(role):
+        return {"status": None, "body": ""}, False, "", ""
+
+    has_path_params = "{" in cell["route"]
+    is_role_bfla = cell["object"] == "User" and (
+        cell.get("action") == "update_role" or cell["route"].rstrip("/").endswith("/role")
+    )
+    if is_role_bfla:
+        return _execute_role_bfla_cell(cell, session, normalized_url, active_client)
+
+    target_obj = session.objects.get(cell["object"])
+    user_or_token = None if role == "anon" else session.accounts.get(role)
+
+    if not has_path_params:
+        cell_secret = target_obj.secret if target_obj is not None else ""
+        resolved_path = _resolve_path(cell["route"])
+        resp = send(
+            token=user_or_token,
+            method=method,
+            path=cell["route"],
+            base_url=normalized_url,
+            client=active_client,
+        )
+        object_changed: bool | None = (
+            None if (is_write_method(method) and resp["status"] in (200, 201, 204)) else False
+        )
+        curl_cmd = _build_curl_cmd(
+            normalized_url,
+            resolved_path,
+            method,
+            role,
+            has_auth=user_or_token is not None,
+        )
+        return resp, object_changed, curl_cmd, cell_secret
+
+    if target_obj is None:
+        return {"status": None, "body": ""}, False, "", ""
+
+    cell_secret = target_obj.secret
+    resolved_path = _resolve_path(cell["route"], object_id=target_obj.id)
+    resp = send(
+        token=user_or_token,
+        method=method,
+        path=cell["route"],
+        object_id=target_obj,
+        base_url=normalized_url,
+        client=active_client,
+    )
+    object_changed = False
+    if is_write_method(method) and resp["status"] in (200, 201, 204):
+        if method == "DELETE":
+            verify_resp = send(
+                token=session.accounts.get("owner"),
+                method="GET",
+                path=cell["route"],
+                object_id=target_obj,
+                base_url=normalized_url,
+                client=active_client,
+            )
+            object_changed = verify_resp["status"] == 404
+        else:
+            object_changed = None
+
+    curl_cmd = _build_curl_cmd(
+        normalized_url,
+        resolved_path,
+        method,
+        role,
+        has_auth=user_or_token is not None,
+    )
+    return resp, object_changed, curl_cmd, cell_secret
+
+
 def run_engine(
     output_file: str = "output/results.json",
     base_url: str = "http://localhost:8000",
@@ -348,48 +596,9 @@ def run_engine(
         for entry in ordered_cells:
             idx = entry["_index"]
             cell = {k: v for k, v in entry.items() if k != "_index"}
-            role = cell["role"]
-            method = cell["method"].upper()
-            target_obj = session.objects.get(cell["object"])
-
-            if target_obj is None or not session.has_role(role):
-                resp = {"status": None, "body": ""}
-                object_changed: bool | None = False
-                curl_cmd = ""
-                cell_secret = ""
-            else:
-                cell_secret = target_obj.secret
-                resolved_path = _resolve_path(cell["route"], object_id=target_obj.id)
-                user_or_token = None if role == "anon" else session.accounts.get(role)
-                resp = send(
-                    token=user_or_token,
-                    method=method,
-                    path=cell["route"],
-                    object_id=target_obj,
-                    base_url=normalized_url,
-                    client=active_client,
-                )
-                object_changed = False
-                if is_write_method(method) and resp["status"] in (200, 201, 204):
-                    if method == "DELETE":
-                        verify_resp = send(
-                            token=session.accounts.get("owner"),
-                            method="GET",
-                            path=cell["route"],
-                            object_id=target_obj,
-                            base_url=normalized_url,
-                            client=active_client,
-                        )
-                        object_changed = verify_resp["status"] == 404
-                    else:
-                        object_changed = None
-                auth_flag = (
-                    f" -H 'Authorization: Bearer <{role}_token>'"
-                    if user_or_token is not None
-                    else ""
-                )
-                curl_cmd = f"curl -X {method} {normalized_url}{resolved_path}{auth_flag}"
-
+            resp, object_changed, curl_cmd, cell_secret = _execute_cell(
+                cell, session, normalized_url, active_client
+            )
             result = evaluate_cell(
                 cell=cell,
                 http_status=resp["status"],

@@ -564,16 +564,31 @@ def test_run_hardcoded_engine_end_to_end_records_one_proven_breach() -> None:
         with open(os.path.join(tmp_dir, "seed.json"), "r", encoding="utf-8") as f:
             seed_data = json.load(f)
 
-    assert len(saved_results) == 5
+    assert len(saved_results) == 10
     assert results == saved_results
     assert [entry["owner"] for entry in seed_data] == ["owner", "other"]
     breaches = [r for r in saved_results if r["breach"]]
-    assert len(breaches) == 1
-    assert breaches[0]["status"] == "BREACH"
-    assert breaches[0]["role"] == "other"
-    assert breaches[0]["route"] == "/invoices/{id}"
-    assert breaches[0]["secret_found"] is True
-    assert seed_data[0]["secret"] in breaches[0]["poc"]["response"]
+    assert len(breaches) == 2
+
+    bola_breach = next(r for r in breaches if r["route"] == "/invoices/{id}")
+    assert bola_breach["status"] == "BREACH"
+    assert bola_breach["role"] == "other"
+    assert bola_breach["secret_found"] is True
+    assert seed_data[0]["secret"] in bola_breach["poc"]["response"]
+
+    bfla_breach = next(r for r in breaches if r["route"] == "/users/{user_id}/role")
+    assert bfla_breach["action"] == "update_role"
+    assert bfla_breach["role"] == "other"
+    assert bfla_breach["status"] == "BREACH"
+    assert bfla_breach["secret_found"] is False
+    assert "admin" in bfla_breach["poc"]["response"]
+    assert "-d '{\"role\":\"admin\"}'" in bfla_breach["poc"]["curl"]
+
+    admin_list_other = next(
+        r for r in saved_results if r["route"] == "/admin/users" and r["role"] == "other"
+    )
+    assert admin_list_other["status"] == "SAFE"
+    assert admin_list_other["http_status"] == 403
 
 
 def test_run_hardcoded_engine_with_fixed_target_records_zero_breaches() -> None:
@@ -597,9 +612,16 @@ def test_run_hardcoded_engine_with_fixed_target_records_zero_breaches() -> None:
         reset_state()
 
     assert sum(1 for r in results if r["breach"]) == 0
-    other_read = next(r for r in results if r["role"] == "other" and r["method"] == "GET")
+    other_read = next(
+        r for r in results if r["role"] == "other" and r["method"] == "GET" and r["route"] == "/invoices/{id}"
+    )
     assert other_read["status"] == "SAFE"
     assert other_read["http_status"] == 403
+    other_role_update = next(
+        r for r in results if r["role"] == "other" and r["route"] == "/users/{user_id}/role"
+    )
+    assert other_role_update["status"] == "SAFE"
+    assert other_role_update["http_status"] == 403
 
 
 def test_execution_helper_send_supports_account_object_template_and_anon() -> None:
@@ -670,6 +692,18 @@ def test_run_hardcoded_engine_with_admin_credentials() -> None:
     assert admin_delete["status"] == "SAFE"
     assert admin_delete["http_status"] == 200
 
+    admin_role_update = next(
+        r for r in results if r["role"] == "admin" and r["route"] == "/users/{user_id}/role"
+    )
+    assert admin_role_update["status"] == "SAFE"
+    assert admin_role_update["http_status"] == 200
+
+    admin_list_users = next(
+        r for r in results if r["role"] == "admin" and r["route"] == "/admin/users"
+    )
+    assert admin_list_users["status"] == "SAFE"
+    assert admin_list_users["http_status"] == 200
+
 
 def test_run_hardcoded_engine_unreachable_url_raises_error() -> None:
     with tempfile.TemporaryDirectory() as tmp_dir:
@@ -698,6 +732,8 @@ def test_build_cells_from_facts_builds_routes_from_facts_json() -> None:
         ("Invoice", "GET", "anon", "DENY"),
         ("Invoice", "DELETE", "other", "DENY"),
         ("Invoice", "DELETE", "admin", "ALLOW"),
+        ("User", "PUT", "other", "DENY"),
+        ("User", "PUT", "admin", "ALLOW"),
     ]
 
     custom_facts = {
