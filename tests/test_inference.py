@@ -4,15 +4,21 @@ from types import SimpleNamespace
 
 import pytest
 
-from extractor.parser import extract_from_repo
+from extractor.parser import extract_from_repo, extract_models
 from inference import (
     DEFAULT_MODEL,
+    LOW_CONFIDENCE_THRESHOLD,
     ROLES,
+    VERIFY_TAG,
     InferenceError,
     derive_action_name,
+    get_low_confidence_cells,
     infer_intended_matrix,
     infer_intended_matrix_heuristic,
+    is_low_confidence,
+    validate_intended_matrix,
 )
+from inference.agent import _expected_object_routes
 
 ROOT = Path(__file__).resolve().parent.parent
 CONTRACT_EXAMPLE = ROOT / "contracts" / "intended_matrix.example.json"
@@ -189,6 +195,15 @@ def test_inference_retries_backfills_and_falls_back_gracefully(
     assert len(still_partial_client.completions.calls) == 2
     assert len(backfilled) == 20
     assert "with heuristic fallback for missing cells" in out
+    backfilled_cell = next(
+        c for c in backfilled if (c["object"], c["action"], c["role"]) == ("User", "list", "anon")
+    )
+    assert "[heuristic fallback]" in backfilled_cell["reason"]
+    assert all(
+        "[heuristic fallback]" not in c["reason"]
+        for c in backfilled
+        if (c["object"], c["action"], c["role"]) != ("User", "list", "anon")
+    )
 
     # 3. If LLM emits garbage JSON when require_llm=False, fall back to heuristic rules cleanly.
     broken_client = _FakeLLMClient("not-json")
@@ -258,3 +273,197 @@ def test_inference_rejects_non_json_or_invalid_contract_when_required(
     monkeypatch.delenv("SNITCH_LLM_API_KEY", raising=False)
     with pytest.raises(InferenceError, match="No LLM API key configured"):
         infer_intended_matrix(facts, output_file=None, require_llm=True)
+
+
+def test_inference_handles_ownership_through_parent() -> None:
+    facts = {
+        "models": [
+            {"name": "Project", "fields": ["id", "owner_id", "title"], "ownership_field": "owner_id"},
+            {"name": "Report", "fields": ["id", "project_id", "summary"], "ownership_field": None},
+            {"name": "Note", "fields": ["id", "body"], "ownership_field": None},
+            {"name": "Post", "fields": ["id", "owner_id", "title"], "ownership_field": "owner_id"},
+            {"name": "Comment", "fields": ["id", "post_id", "author_id", "body"], "ownership_field": None},
+        ],
+        "routes": [
+            {
+                "route": "/reports/{id}",
+                "method": "GET",
+                "object": "Report",
+                "path_params": ["id"],
+                "requires_auth": True,
+                "guards": ["get_current_user"],
+                "ownership_field": None,
+            },
+            {
+                "route": "/reports/{id}",
+                "method": "DELETE",
+                "object": "Report",
+                "path_params": ["id"],
+                "requires_auth": True,
+                "guards": ["get_current_user"],
+                "ownership_field": None,
+            },
+            {
+                "route": "/projects/{project_id}/notes/{id}",
+                "method": "GET",
+                "object": "Note",
+                "path_params": ["project_id", "id"],
+                "requires_auth": True,
+                "guards": ["get_current_user"],
+                "ownership_field": None,
+            },
+            {
+                "route": "/comments/{id}",
+                "method": "GET",
+                "object": "Comment",
+                "path_params": ["id"],
+                "requires_auth": True,
+                "guards": ["get_current_user"],
+                "ownership_field": None,
+            },
+            {
+                "route": "/comments/{id}",
+                "method": "DELETE",
+                "object": "Comment",
+                "path_params": ["id"],
+                "requires_auth": True,
+                "guards": ["get_current_user"],
+                "ownership_field": None,
+            },
+        ],
+    }
+
+    expected_rows = _expected_object_routes(facts)
+    by_obj_route = {(r["object"], r["method"]): r for r in expected_rows}
+    for key in (("Report", "GET"), ("Report", "DELETE"), ("Note", "GET")):
+        row = by_obj_route[key]
+        assert row["ownership_field"] == "project_id"
+        assert row["ownership_parent"] == "Project.owner_id (project_id)"
+
+    comment_row = by_obj_route[("Comment", "GET")]
+    assert comment_row["ownership_field"] == "author_id"
+    assert "ownership_parent" not in comment_row
+
+    cells = infer_intended_matrix_heuristic(facts)
+    by_key = {(c["object"], c["action"], c["role"]): c for c in cells}
+
+    for obj, action in (("Report", "read"), ("Report", "delete"), ("Note", "read")):
+        assert by_key[(obj, action, "owner")]["intended"] == "ALLOW"
+        assert by_key[(obj, action, "owner")]["confidence"] == 0.65
+        assert by_key[(obj, action, "owner")]["confidence"] < LOW_CONFIDENCE_THRESHOLD
+        assert VERIFY_TAG in by_key[(obj, action, "owner")]["reason"]
+        assert by_key[(obj, action, "owner")]["reason"].count("via ") <= 1
+
+        assert by_key[(obj, action, "other")]["intended"] == "DENY"
+        assert by_key[(obj, action, "other")]["confidence"] == 0.60
+        assert by_key[(obj, action, "other")]["confidence"] < LOW_CONFIDENCE_THRESHOLD
+        assert VERIFY_TAG in by_key[(obj, action, "other")]["reason"]
+        assert by_key[(obj, action, "other")]["reason"].count("via ") <= 1
+        assert "Project.owner_id (project_id)" in by_key[(obj, action, "other")]["reason"]
+
+        assert by_key[(obj, action, "anon")]["intended"] == "DENY"
+        assert by_key[(obj, action, "admin")]["intended"] == "ALLOW"
+
+    assert by_key[("Comment", "read", "other")]["intended"] == "DENY"
+    assert by_key[("Comment", "read", "other")]["confidence"] == 0.60
+    assert by_key[("Comment", "read", "other")]["confidence"] < LOW_CONFIDENCE_THRESHOLD
+    assert VERIFY_TAG in by_key[("Comment", "read", "other")]["reason"]
+    assert "author_id" in by_key[("Comment", "read", "other")]["reason"]
+
+    assert by_key[("Comment", "delete", "other")]["intended"] == "DENY"
+    assert by_key[("Comment", "delete", "other")]["confidence"] == 0.96
+    assert "author_id" in by_key[("Comment", "delete", "other")]["reason"]
+
+
+def test_inference_flags_low_confidence_cells_with_verify_tag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("SNITCH_LLM_API_KEY", raising=False)
+
+    facts = extract_from_repo(str(ROOT), output_file=str(tmp_path / "facts.json"))
+    cells = infer_intended_matrix(facts, output_file=None)
+    out = capsys.readouterr().out
+
+    low_conf = get_low_confidence_cells(cells)
+    assert len(low_conf) == 1
+    assert low_conf[0]["object"] == "Invoice"
+    assert low_conf[0]["action"] == "delete"
+    assert low_conf[0]["role"] == "admin"
+    assert low_conf[0]["intended"] == "ALLOW"
+    assert low_conf[0]["confidence"] < LOW_CONFIDENCE_THRESHOLD
+    assert VERIFY_TAG in low_conf[0]["reason"]
+    assert "Flagged 1 low-confidence cell(s)" in out
+
+    # LLM response with confidence < 0.7 also keeps intended value and gets tagged with [verify].
+    llm_cells = json.loads(json.dumps(cells))
+    for c in llm_cells:
+        if (c["object"], c["action"], c["role"]) == ("Invoice", "read", "admin"):
+            c["confidence"] = 0.6
+            c["reason"] = "Uncertain whether admin may view user invoices."
+    fake_client = _FakeLLMClient(json.dumps({"cells": llm_cells}))
+
+    parsed = infer_intended_matrix(facts, output_file=None, client=fake_client)
+    sys_msg = fake_client.completions.last_kwargs["messages"][0]["content"]
+    assert "0.7" in sys_msg and "verify" in sys_msg.lower()
+    assert "ownership_parent" in sys_msg
+
+    admin_read = next(
+        c for c in parsed if (c["object"], c["action"], c["role"]) == ("Invoice", "read", "admin")
+    )
+    assert admin_read["intended"] == "ALLOW"
+    assert is_low_confidence(admin_read)
+    assert admin_read["reason"] == f"{VERIFY_TAG} Uncertain whether admin may view user invoices."
+    assert len(get_low_confidence_cells(parsed)) == 2
+
+
+def test_extractor_recognizes_author_id_and_validation_caps_llm_confidence() -> None:
+    class Comment:
+        id: int
+        author_id: int
+        body: str
+
+    extracted = extract_models([Comment])
+    assert extracted == [
+        {
+            "name": "Comment",
+            "fields": ["id", "author_id", "body"],
+            "ownership_field": "author_id",
+        }
+    ]
+
+    facts = {
+        "models": extracted,
+        "routes": [
+            {
+                "route": "/comments/{id}",
+                "method": "GET",
+                "object": "Comment",
+                "path_params": ["id"],
+                "requires_auth": True,
+                "guards": ["get_current_user"],
+                "ownership_field": "author_id",
+            }
+        ],
+    }
+
+    overconfident_llm_cells = [
+        {
+            "object": "Comment",
+            "action": "read",
+            "route": "/comments/{id}",
+            "method": "GET",
+            "role": role,
+            "intended": "DENY" if role in ("other", "anon") else "ALLOW",
+            "reason": "Comment has author_id.",
+            "confidence": 0.96,
+        }
+        for role in ROLES
+    ]
+    validated = validate_intended_matrix(overconfident_llm_cells, facts=facts)
+    other_read = next(c for c in validated if c["role"] == "other")
+    assert other_read["confidence"] == 0.60
+    assert other_read["confidence"] < LOW_CONFIDENCE_THRESHOLD
+    assert other_read["reason"].startswith(VERIFY_TAG)

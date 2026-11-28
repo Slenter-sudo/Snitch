@@ -19,6 +19,15 @@ REQUIRED_CELL_KEYS = {
     "confidence",
 }
 DEFAULT_MODEL = "gpt-4o-mini"
+LOW_CONFIDENCE_THRESHOLD = 0.7
+VERIFY_TAG = "[verify]"
+AUTHOR_OWNERSHIP_FIELDS = ("author_id", "creator_id", "created_by")
+DIRECT_OWNERSHIP_CANDIDATES = (
+    "owner_id",
+    "user_id",
+    "tenant_id",
+    *AUTHOR_OWNERSHIP_FIELDS,
+)
 
 _ENV_PATH = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -180,13 +189,81 @@ def _disambiguate_actions(rows: list[dict[str, Any]]) -> None:
             row["action"] = candidate
 
 
+def _format_ownership_parent(
+    parent_name: str,
+    parent_owner_field: str | None,
+    existing_parent: str | None,
+    link_field: str,
+) -> str:
+    """Format parent-ownership provenance cleanly without repeated 'via' phrases."""
+    if existing_parent and existing_parent.endswith(")"):
+        return f"{existing_parent[:-1]} -> {link_field})"
+    if existing_parent:
+        return f"{existing_parent} ({link_field})"
+    return f"{parent_name}.{parent_owner_field} ({link_field})"
+
+
+def _resolve_model_ownership(
+    facts: dict[str, Any],
+) -> tuple[dict[str, str | None], dict[str, str], dict[str, str]]:
+    """Resolve direct ownership fields and transitive ownership-through-parent (e.g. Report via Project)."""
+    raw_models = [
+        m for m in facts.get("models", []) if isinstance(m, dict) and m.get("name")
+    ]
+    ownership_fields: dict[str, str | None] = {}
+    ownership_parents: dict[str, str] = {}
+    slug_to_model: dict[str, str] = {}
+
+    for m in raw_models:
+        name = str(m["name"])
+        slug = _slugify(name)
+        slug_to_model[slug] = name
+        if slug.endswith("s") and len(slug) > 1:
+            slug_to_model.setdefault(slug[:-1], name)
+        else:
+            slug_to_model.setdefault(f"{slug}s", name)
+
+        direct = m.get("ownership_field")
+        if not direct:
+            fields = m.get("fields") or []
+            for candidate in DIRECT_OWNERSHIP_CANDIDATES:
+                if candidate in fields:
+                    direct = candidate
+                    break
+        ownership_fields[name] = direct
+
+    # Propagate ownership through parent foreign keys (e.g. project_id -> Project.owner_id).
+    for _ in range(len(raw_models)):
+        changed = False
+        for m in raw_models:
+            name = str(m["name"])
+            if ownership_fields.get(name):
+                continue
+            for field_name in m.get("fields") or []:
+                field_str = str(field_name)
+                if not field_str.endswith("_id") or len(field_str) <= 3:
+                    continue
+                target_slug = _slugify(field_str[:-3])
+                parent_name = slug_to_model.get(target_slug)
+                if parent_name and parent_name != name and ownership_fields.get(parent_name):
+                    ownership_fields[name] = field_str
+                    ownership_parents[name] = _format_ownership_parent(
+                        parent_name,
+                        ownership_fields[parent_name],
+                        ownership_parents.get(parent_name),
+                        field_str,
+                    )
+                    changed = True
+                    break
+        if not changed:
+            break
+
+    return ownership_fields, ownership_parents, slug_to_model
+
+
 def _expected_object_routes(facts: dict[str, Any]) -> list[dict[str, Any]]:
     """Build normalized metadata rows for every facts.json route attached to an object."""
-    models = {
-        m["name"]: m
-        for m in facts.get("models", [])
-        if isinstance(m, dict) and m.get("name")
-    }
+    ownership_fields, ownership_parents, slug_to_model = _resolve_model_ownership(facts)
     rows: list[dict[str, Any]] = []
     for route_entry in facts.get("routes", []):
         if not isinstance(route_entry, dict):
@@ -197,24 +274,62 @@ def _expected_object_routes(facts: dict[str, Any]) -> list[dict[str, Any]]:
         method = str(route_entry.get("method", "")).upper()
         route_path = str(route_entry.get("route", ""))
         action = derive_action_name(route_entry)
-        ownership_field = route_entry.get("ownership_field") or (
-            models.get(obj_name, {}).get("ownership_field")
-        )
-        rows.append(
-            {
-                "object": obj_name,
-                "action": action,
-                "route": route_path,
-                "method": method,
-                "path_params": list(route_entry.get("path_params") or []),
-                "request_model": route_entry.get("request_model"),
-                "requires_auth": bool(route_entry.get("requires_auth", True)),
-                "guards": list(route_entry.get("guards") or []),
-                "ownership_field": ownership_field,
-            }
-        )
+        path_params = list(route_entry.get("path_params") or [])
+
+        ownership_field = route_entry.get("ownership_field") or ownership_fields.get(obj_name)
+        ownership_parent = ownership_parents.get(obj_name)
+
+        # Also infer parent ownership from route path params (e.g. /projects/{project_id}/notes/{id}).
+        if not ownership_field:
+            for param in path_params:
+                param_str = str(param)
+                if param_str.endswith("_id") and len(param_str) > 3:
+                    parent_name = slug_to_model.get(_slugify(param_str[:-3]))
+                    if parent_name and ownership_fields.get(parent_name):
+                        ownership_field = param_str
+                        ownership_parent = _format_ownership_parent(
+                            parent_name,
+                            ownership_fields[parent_name],
+                            ownership_parents.get(parent_name),
+                            param_str,
+                        )
+                        break
+
+        row_data: dict[str, Any] = {
+            "object": obj_name,
+            "action": action,
+            "route": route_path,
+            "method": method,
+            "path_params": path_params,
+            "request_model": route_entry.get("request_model"),
+            "requires_auth": bool(route_entry.get("requires_auth", True)),
+            "guards": list(route_entry.get("guards") or []),
+            "ownership_field": ownership_field,
+        }
+        if ownership_parent:
+            row_data["ownership_parent"] = ownership_parent
+        rows.append(row_data)
     _disambiguate_actions(rows)
     return rows
+
+
+def is_low_confidence(
+    cell: dict[str, Any],
+    threshold: float = LOW_CONFIDENCE_THRESHOLD,
+) -> bool:
+    """Return True if a matrix cell's confidence is below the verification threshold (< 0.7)."""
+    conf = cell.get("confidence")
+    if isinstance(conf, bool) or not isinstance(conf, (int, float)):
+        return True
+    return float(conf) < threshold
+
+
+def get_low_confidence_cells(
+    cells: list[dict[str, Any]],
+    threshold: float = LOW_CONFIDENCE_THRESHOLD,
+) -> list[dict[str, Any]]:
+    """Return all cells with confidence < threshold (tagged for human verification)."""
+    return [cell for cell in cells if is_low_confidence(cell, threshold=threshold)]
 
 
 def validate_intended_matrix(
@@ -263,6 +378,10 @@ def validate_intended_matrix(
         if not (0.0 <= conf_float <= 1.0):
             raise InferenceError(f"Cell {idx} field 'confidence' must be within [0, 1].")
 
+        reason_text = raw["reason"].strip()
+        if conf_float < LOW_CONFIDENCE_THRESHOLD and "verify" not in reason_text.lower():
+            reason_text = f"{VERIFY_TAG} {reason_text}"
+
         cell = {
             "object": raw["object"].strip(),
             "action": raw["action"].strip(),
@@ -270,7 +389,7 @@ def validate_intended_matrix(
             "method": method,
             "role": role,
             "intended": intended,
-            "reason": raw["reason"].strip(),
+            "reason": reason_text,
             "confidence": round(conf_float, 4),
         }
         cell_key = (cell["object"], cell["action"], cell["role"])
@@ -299,6 +418,28 @@ def validate_intended_matrix(
         }
         if unexpected:
             raise InferenceError(f"Intended matrix contains unexpected rows: {sorted(unexpected)}")
+        row_by_key = {(row["object"], row["action"]): row for row in expected_rows}
+        for cell in normalized:
+            row = row_by_key.get((cell["object"], cell["action"]))
+            if row is None:
+                continue
+            cap: float | None = None
+            if row.get("ownership_parent") and cell["role"] in ("owner", "other"):
+                cap = 0.65 if cell["role"] == "owner" else 0.60
+            elif (
+                row.get("ownership_field") in AUTHOR_OWNERSHIP_FIELDS
+                and row.get("method") == "GET"
+                and cell["role"] == "other"
+            ):
+                cap = 0.60
+            if cap is not None:
+                cell["confidence"] = round(min(cell["confidence"], cap), 4)
+                if (
+                    cell["confidence"] < LOW_CONFIDENCE_THRESHOLD
+                    and "verify" not in cell["reason"].lower()
+                ):
+                    cell["reason"] = f"{VERIFY_TAG} {cell['reason']}"
+
         normalized.sort(
             key=lambda c: (
                 row_order[(c["object"], c["action"])],
@@ -316,6 +457,7 @@ def _decide_cell_policy(row: dict[str, Any], role: str) -> tuple[str, str, float
     route_path = row["route"]
     method = row["method"]
     ownership_field = row["ownership_field"]
+    ownership_parent = row.get("ownership_parent")
     path_params = row["path_params"]
     requires_auth = row["requires_auth"]
     guards = [str(g).lower() for g in row["guards"]]
@@ -344,19 +486,41 @@ def _decide_cell_policy(row: dict[str, Any], role: str) -> tuple[str, str, float
 
     if ownership_field and path_params:
         if role == "owner":
-            return ("ALLOW", f"The owner of the {obj_name} can {action} their own resource.", 0.98)
+            if ownership_parent:
+                return (
+                    "ALLOW",
+                    f"{VERIFY_TAG} {obj_name} appears owned via {ownership_parent}, so the parent owner can likely {action} this resource.",
+                    0.65,
+                )
+            return (
+                "ALLOW",
+                f"The owner of the {obj_name} can {action} their own resource.",
+                0.98,
+            )
         if role == "other":
+            if ownership_parent:
+                return (
+                    "DENY",
+                    f"{VERIFY_TAG} {obj_name} appears owned via {ownership_parent}, so another user likely should not {action} someone else's {obj_name}.",
+                    0.60,
+                )
+            if method == "GET" and ownership_field in AUTHOR_OWNERSHIP_FIELDS:
+                return (
+                    "DENY",
+                    f"{VERIFY_TAG} {obj_name} has {ownership_field}, so reading another user's {obj_name} may be restricted or public.",
+                    0.60,
+                )
             return (
                 "DENY",
                 f"{obj_name} has {ownership_field}, so another user must not {action} someone else's {obj_name}.",
                 0.96,
             )
         if role == "admin":
-            if method == "DELETE":
+            if not is_admin_only and method in ("DELETE", "PUT", "PATCH"):
                 return (
                     "ALLOW",
-                    f"An administrator can usually {action} any {obj_name}, though ownership guards should still be verified.",
-                    0.75,
+                    f"{VERIFY_TAG} Admin can probably {action} {obj_name}, but route guards do not explicitly confirm admin override.",
+                    0.55,
                 )
             return ("ALLOW", f"An administrator may {action} any {obj_name} for moderation.", 0.9)
 
@@ -419,7 +583,7 @@ def _backfill_missing_cells(
                         "method": row["method"],
                         "role": role,
                         "intended": intended,
-                        "reason": reason,
+                        "reason": f"{reason} [heuristic fallback]",
                         "confidence": confidence,
                     }
                 )
@@ -491,10 +655,15 @@ def _call_llm_for_matrix(
         "reason (one short sentence), confidence (number between 0 and 1). "
         "Apply standard least-privilege RBAC and object-ownership principles: "
         "1) Unauthenticated (anon) requests should be DENY when authentication is required. "
-        "2) Routes operating on an instance of a user-owned resource (models with an ownership_field and path parameters) "
+        "2) Routes operating on an instance of a user-owned resource (models with a direct ownership_field OR "
+        "transitive ownership through a parent model via ownership_parent / <parent>_id foreign keys or parent path parameters) "
         "should ALLOW owner and admin, and DENY other users. "
         "3) Administrative, privilege-management, or moderation operations and admin-scoped endpoints "
-        "should ALLOW admin only and DENY owner, other, and anon."
+        "should ALLOW admin only and DENY owner, other, and anon. "
+        "4) Calibrate confidence: use >= 0.90 when guards or direct ownership_field are explicit; "
+        "use < 0.70 (e.g. 0.55-0.65) and prefix reason with \"[verify]\" whenever ownership is inferred indirectly through a parent model (ownership_parent), "
+        "for GET as other on authored content models (author_id/creator_id/created_by) where reading might be public, "
+        "or when static facts do not confirm whether admin may mutate or delete a user-owned resource without an explicit admin guard, while still setting intended to ALLOW or DENY so the cell is tested."
     )
     user_payload = {
         "roles": list(ROLES),
@@ -585,6 +754,12 @@ def infer_intended_matrix(
         source_label = "Inference: heuristic fallback"
 
     print(source_label)
+    low_conf = get_low_confidence_cells(cells)
+    if low_conf:
+        print(
+            f"Flagged {len(low_conf)} low-confidence cell(s) "
+            f"(< {LOW_CONFIDENCE_THRESHOLD}) as 'verify'"
+        )
 
     if output_file:
         output_dir = os.path.dirname(output_file)
