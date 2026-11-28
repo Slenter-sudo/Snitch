@@ -8,8 +8,8 @@ so no account is made by hand and nothing touches the app's database directly.
         session.tokens            # {"owner": "...", "other": "..."} (+ "admin" if given)
         session.headers("other")  # {"Authorization": "Bearer ..."}
         session.objects["Invoice"].secret   # "MARKER-1a2b3c", only the owner should see it
-        session.seeds             # one planted invoice per user (owner AND other)
-        write_seed_json(session, "output/seed.json")  # [{invoice_id, owner, secret}, ...]
+        session.seeds             # one planted object per user
+        write_seed_json(session, "output/seed.json")  # [{object, id, owner, secret}, ...]
 
 Write cells (PUT/PATCH/DELETE/POST) change state: a BFLA test can make "other" an admin,
 and a DELETE removes the planted invoice. So each write cell gets its own throw-away
@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import sys
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Iterable
@@ -33,6 +34,17 @@ import httpx
 WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 TOKEN_KEYS = ("token", "access_token")
 EMAIL_DOMAIN = "snitch.test"
+_ID_OR_OWNER_FIELDS = {
+    "id",
+    "owner_id",
+    "user_id",
+    "tenant_id",
+    "author_id",
+    "creator_id",
+    "created_by",
+}
+_NUMERIC_FIELD_HINTS = ("amount", "price", "count", "total")
+_AUTH_ROUTES = {"/signup", "/login"}
 
 
 class ProvisionError(RuntimeError):
@@ -151,21 +163,150 @@ def signup_and_login(client: httpx.Client, role: str, run_id: str, label: str | 
     return account
 
 
+def _coerce_facts(facts: dict[str, Any] | str | os.PathLike[str] | None) -> dict[str, Any] | None:
+    """Load facts.json from a path or return an in-memory facts dict."""
+    if facts is None:
+        return None
+    if isinstance(facts, (str, os.PathLike)):
+        with open(facts, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    return facts if isinstance(facts, dict) else None
+
+
+def _create_routes_from_facts(facts: dict[str, Any] | None) -> list[tuple[str, str]]:
+    """Return [(object_name, post_route), ...] for creatable non-User objects in facts.json."""
+    if facts is None:
+        return [("Invoice", "/invoices")]
+
+    targets: list[tuple[str, str]] = []
+    seen_targets: set[tuple[str, str]] = set()
+    references_invoice = False
+
+    for route_entry in facts.get("routes") or []:
+        if not isinstance(route_entry, dict):
+            continue
+        obj_name = route_entry.get("object")
+        route_path = str(route_entry.get("route") or "")
+        if obj_name == "Invoice" or "/invoices" in route_path:
+            references_invoice = True
+        method = str(route_entry.get("method", "")).upper()
+        path_params = route_entry.get("path_params") or []
+        if (
+            not obj_name
+            or obj_name == "User"
+            or method != "POST"
+            or path_params
+            or "{" in route_path
+            or route_path.rstrip("/") in _AUTH_ROUTES
+        ):
+            continue
+        key = (str(obj_name), route_path)
+        if key not in seen_targets:
+            seen_targets.add(key)
+            targets.append(key)
+
+    if targets:
+        return targets
+
+    for model in facts.get("models") or []:
+        if isinstance(model, dict) and model.get("name") == "Invoice":
+            references_invoice = True
+            break
+
+    if references_invoice:
+        return [("Invoice", "/invoices")]
+    return []
+
+
+def _build_seed_payload(
+    object_name: str,
+    route: str,
+    secret: str,
+    facts: dict[str, Any] | None = None,
+    amount: float = 100.0,
+) -> dict[str, Any]:
+    """Build a JSON creation body for planting `object_name` with `secret` from facts.json."""
+    models_by_name = {
+        m["name"]: m
+        for m in ((facts or {}).get("models") or [])
+        if isinstance(m, dict) and m.get("name")
+    }
+
+    target_model = None
+    for route_entry in (facts or {}).get("routes") or []:
+        if (
+            isinstance(route_entry, dict)
+            and route_entry.get("route") == route
+            and str(route_entry.get("method", "")).upper() == "POST"
+        ):
+            req_model = route_entry.get("request_model")
+            if req_model and req_model in models_by_name:
+                target_model = models_by_name[req_model]
+                break
+
+    if target_model is None and object_name in models_by_name:
+        target_model = models_by_name[object_name]
+
+    if target_model is not None:
+        payload: dict[str, Any] = {}
+        for field_name in target_model.get("fields") or []:
+            name = str(field_name)
+            if name in _ID_OR_OWNER_FIELDS:
+                continue
+            if any(hint in name.lower() for hint in _NUMERIC_FIELD_HINTS):
+                payload[name] = amount
+            else:
+                payload[name] = secret
+        if payload:
+            return payload
+
+    if object_name == "Invoice":
+        return {"amount": amount, "note": secret}
+    return {"note": secret}
+
+
 # --- planted objects -------------------------------------------------------------
+def plant_object(
+    client: httpx.Client,
+    owner: Account,
+    object_name: str = "Invoice",
+    route: str = "/invoices",
+    payload: dict[str, Any] | None = None,
+    facts: dict[str, Any] | str | os.PathLike[str] | None = None,
+    amount: float = 100.0,
+) -> PlantedObject:
+    """Create an object of `object_name` via `POST route` as `owner` with a unique MARKER."""
+    facts_dict = _coerce_facts(facts)
+    secret = new_marker()
+    if payload is not None:
+        body = dict(payload)
+        for val in body.values():
+            if isinstance(val, str) and "MARKER-" in val:
+                secret = val
+                break
+    else:
+        body = _build_seed_payload(object_name, route, secret, facts=facts_dict, amount=amount)
+
+    label = f"creating the planted {object_name.lower()}"
+    response = client.post(route, json=body, headers=owner.headers)
+    if response.status_code not in (200, 201):
+        raise _fail(label, response)
+    data = _json(response, label)
+    if secret not in response.text:
+        raise ProvisionError(
+            f"the planted {object_name.lower()} does not echo its secret; cannot verify planting"
+        )
+    try:
+        object_id = int(data["id"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ProvisionError(f"{label}: reply has no usable 'id'") from exc
+    return PlantedObject(object=object_name, id=object_id, owner_role=owner.role, secret=secret)
+
+
 def plant_invoice(client: httpx.Client, owner: Account, amount: float = 100.0) -> PlantedObject:
     """Create an invoice as `owner` with a unique MARKER in its note."""
-    secret = new_marker()
-    response = client.post("/invoices", json={"amount": amount, "note": secret}, headers=owner.headers)
-    if response.status_code not in (200, 201):
-        raise _fail("creating the planted invoice", response)
-    data = _json(response, "creating the planted invoice")
-    if secret not in response.text:
-        raise ProvisionError("the planted invoice does not echo its secret; cannot verify planting")
-    try:
-        invoice_id = int(data["id"])
-    except (KeyError, TypeError, ValueError) as exc:
-        raise ProvisionError("creating the planted invoice: reply has no usable 'id'") from exc
-    return PlantedObject(object="Invoice", id=invoice_id, owner_role=owner.role, secret=secret)
+    return plant_object(client, owner, object_name="Invoice", route="/invoices", amount=amount)
 
 
 # --- main entry points ----------------------------------------------------------
@@ -174,9 +315,10 @@ def provision(
     admin_email: str | None = None,
     admin_password: str | None = None,
     run_id: str | None = None,
+    facts: dict[str, Any] | str | os.PathLike[str] | None = None,
 ) -> Session:
     """Create userA ("owner") and userB ("other"), optionally log in the admin,
-    and plant one invoice per user, each with its own MARKER.
+    and plant one object per user per creatable resource in `facts` (default: Invoice).
 
     Every run uses new e-mail addresses, so scanning the same app twice never hits
     "email already registered".
@@ -190,23 +332,55 @@ def provision(
     if admin_email and admin_password:
         session.accounts["admin"] = login(client, admin_email, admin_password, "admin")
 
-    for role in ("owner", "other"):
-        session.seeds.append(plant_invoice(client, session.accounts[role]))
+    facts_dict = _coerce_facts(facts)
+    for obj_name, create_route in _create_routes_from_facts(facts_dict):
+        if obj_name in session.objects:
+            continue
+        try:
+            owner_seed = plant_object(
+                client,
+                session.accounts["owner"],
+                object_name=obj_name,
+                route=create_route,
+                facts=facts_dict,
+            )
+            other_seed = plant_object(
+                client,
+                session.accounts["other"],
+                object_name=obj_name,
+                route=create_route,
+                facts=facts_dict,
+            )
+        except ProvisionError as exc:
+            if facts_dict is None:
+                raise
+            print(
+                f"Warning: skipping provisioning for {obj_name} ({create_route}): {exc}",
+                file=sys.stderr,
+            )
+            continue
+        session.seeds.extend((owner_seed, other_seed))
+        # The matrix's "owner" object: what "other" must NOT be able to read or delete.
+        session.objects[obj_name] = owner_seed
+
     if len({seed.secret for seed in session.seeds}) != len(session.seeds):
         raise ProvisionError("two planted secrets are equal; run again")
 
-    # The matrix's "owner" object: what "other" must NOT be able to read or delete.
-    session.objects["Invoice"] = session.seeds[0]
     return session
 
 
 def seed_map(session: Session) -> list[dict[str, Any]]:
-    """[{invoice_id, owner, secret}, ...]: which user owns which planted object and secret.
+    """[{object, id, owner, secret}, ...]: which user owns which planted object and secret.
 
     No tokens or passwords here, so it is safe to save.
     """
     return [
-        {"invoice_id": seed.id, "owner": seed.owner_role, "secret": seed.secret}
+        {
+            "object": seed.object,
+            "id": seed.id,
+            "owner": seed.owner_role,
+            "secret": seed.secret,
+        }
         for seed in session.seeds
     ]
 

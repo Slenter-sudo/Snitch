@@ -62,7 +62,7 @@ async def async_send(
 
 def unknown_result(cell: Cell) -> Result:
     """A results.json entry for a cell we could not test (timeout, crash)."""
-    return {
+    result: Result = {
         "object": cell.get("object"),
         "action": cell.get("action"),
         "route": cell.get("route"),
@@ -75,6 +75,11 @@ def unknown_result(cell: Cell) -> Result:
         "breach": False,
         "poc": {"curl": "", "response": "", "fix": ""},
     }
+    if "reason" in cell:
+        result["reason"] = cell["reason"]
+    if "confidence" in cell:
+        result["confidence"] = cell["confidence"]
+    return result
 
 
 def _check_limits(max_concurrency: int, cell_timeout: float) -> None:

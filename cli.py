@@ -10,6 +10,7 @@ if ROOT_DIR not in sys.path:
 
 from engine.core import run_engine
 from extractor.parser import extract_from_repo
+from inference.agent import InferenceError, infer_intended_matrix
 from provisioner.core import ProvisionError
 
 
@@ -58,18 +59,22 @@ def main() -> None:
         print(f"Output directory: {args.output}")
 
         facts_path = os.path.join(args.output, "facts.json")
+        matrix_path = os.path.join(args.output, "intended_matrix.json")
         results_path = os.path.join(args.output, "results.json")
 
         extract_from_repo(args.repo, output_file=facts_path)
         try:
+            infer_intended_matrix(facts_path, output_file=matrix_path)
             results = run_engine(
                 output_file=results_path,
                 base_url=args.url,
                 admin_email=args.admin_email,
                 admin_password=args.admin_password,
+                repo_path=args.repo,
                 facts_file=facts_path,
+                matrix_file=matrix_path,
             )
-        except (ProvisionError, RuntimeError, httpx.HTTPError) as exc:
+        except (InferenceError, ProvisionError, RuntimeError, httpx.HTTPError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             sys.exit(1)
 

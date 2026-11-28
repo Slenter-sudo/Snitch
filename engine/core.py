@@ -10,12 +10,21 @@ import httpx
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
 from engine.http_utils import _extract_auth_headers, _resolve_path
 from engine.orchestrator import DEFAULT_CELL_TIMEOUT, run_blocking_cells, unknown_result
 from extractor.parser import extract_from_repo
-from inference.agent import derive_action_name
+from inference.agent import derive_action_name, infer_intended_matrix, validate_intended_matrix
 from oracle.verdict import verdict
-from provisioner.core import ProvisionError, fresh_user, provision, write_seed_json
+from provisioner.core import (
+    PlantedObject,
+    ProvisionError,
+    fresh_user,
+    new_marker,
+    provision,
+    write_seed_json,
+)
 
 WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
@@ -195,22 +204,81 @@ def build_cells_from_facts(
     return cells
 
 
+def load_intended_matrix(
+    matrix_or_path: list[dict[str, Any]] | str | os.PathLike[str],
+    facts: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Load intended_matrix.json from disk or a list and validate against the Snitch contract."""
+    if isinstance(matrix_or_path, (str, os.PathLike)):
+        with open(matrix_or_path, "r", encoding="utf-8") as f:
+            raw_cells = json.load(f)
+    else:
+        raw_cells = matrix_or_path
+    return validate_intended_matrix(raw_cells, facts=facts)
+
+
+def _load_facts_dict(
+    output_file: str,
+    facts: dict[str, Any] | None = None,
+    facts_file: str | None = None,
+    repo_path: str | None = None,
+) -> dict[str, Any] | None:
+    """Load facts.json as a dict if available from memory, facts_file, or sibling facts.json."""
+    if facts is not None:
+        return facts
+    if facts_file is not None and os.path.isfile(facts_file):
+        with open(facts_file, "r", encoding="utf-8") as f:
+            return json.load(f)
+    if repo_path is not None:
+        return None
+    output_dir = os.path.dirname(output_file)
+    default_facts_path = os.path.join(output_dir, "facts.json") if output_dir else "facts.json"
+    if os.path.isfile(default_facts_path):
+        with open(default_facts_path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return None
+
+
 def _load_cells_for_run(
     output_file: str,
     facts: dict[str, Any] | None = None,
     facts_file: str | None = None,
-) -> list[dict[str, Any]]:
-    """Resolve cells from explicit facts, facts_file, sibling facts.json, or static extraction."""
-    if facts is not None:
-        return build_cells_from_facts(facts)
-    if facts_file is not None:
-        return build_cells_from_facts(facts_file)
-
+    intended_matrix: list[dict[str, Any]] | None = None,
+    matrix_file: str | None = None,
+    use_inference: bool = False,
+    repo_path: str | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """Resolve test cells from intended_matrix, matrix_file, inference, or static facts.json."""
+    target_repo = repo_path or REPO_ROOT
     output_dir = os.path.dirname(output_file)
     default_facts_path = os.path.join(output_dir, "facts.json") if output_dir else "facts.json"
-    if not os.path.isfile(default_facts_path):
-        extract_from_repo(".", output_file=default_facts_path)
-    return build_cells_from_facts(default_facts_path)
+    loaded_facts = _load_facts_dict(
+        output_file, facts=facts, facts_file=facts_file, repo_path=repo_path
+    )
+    if loaded_facts is None and repo_path is not None:
+        loaded_facts = extract_from_repo(target_repo, output_file=default_facts_path)
+
+    if intended_matrix is not None:
+        return validate_intended_matrix(intended_matrix), loaded_facts
+    if matrix_file is not None:
+        return load_intended_matrix(matrix_file), loaded_facts
+
+    if use_inference:
+        if loaded_facts is None:
+            loaded_facts = extract_from_repo(target_repo, output_file=default_facts_path)
+        default_matrix_path = (
+            os.path.join(output_dir, "intended_matrix.json") if output_dir else "intended_matrix.json"
+        )
+        return infer_intended_matrix(loaded_facts, output_file=default_matrix_path), loaded_facts
+
+    if facts is not None:
+        return build_cells_from_facts(facts), loaded_facts
+    if facts_file is not None:
+        return build_cells_from_facts(facts_file), loaded_facts
+
+    if loaded_facts is None:
+        loaded_facts = extract_from_repo(target_repo, output_file=default_facts_path)
+    return build_cells_from_facts(loaded_facts), loaded_facts
 
 
 def is_write_method(method: str) -> bool:
@@ -303,7 +371,7 @@ def evaluate_cell(
         else {"curl": "", "response": "", "fix": ""}
     )
 
-    return {
+    result: dict[str, Any] = {
         "object": cell["object"],
         "action": cell["action"],
         "route": cell["route"],
@@ -316,6 +384,11 @@ def evaluate_cell(
         "breach": breach,
         "poc": poc,
     }
+    if "reason" in cell:
+        result["reason"] = cell["reason"]
+    if "confidence" in cell:
+        result["confidence"] = cell["confidence"]
+    return result
 
 
 def _no_cookie_jar() -> CookieJar:
@@ -327,6 +400,7 @@ def _open_target_session(
     normalized_url: str,
     admin_email: str | None = None,
     admin_password: str | None = None,
+    facts: dict[str, Any] | None = None,
 ) -> tuple[httpx.Client, Any]:
     """Connect to the running target HTTP server (trying 127.0.0.1 for localhost) or fail loudly."""
     for candidate_url in _candidate_urls(normalized_url):
@@ -341,6 +415,7 @@ def _open_target_session(
                 network_client,
                 admin_email=admin_email,
                 admin_password=admin_password,
+                facts=facts,
             )
             return network_client, session
         except httpx.ConnectError:
@@ -572,12 +647,146 @@ def _is_role_bfla_cell(cell: dict[str, Any]) -> bool:
     return cell.get("action") == "update_role" or cell["route"].rstrip("/").endswith("/role")
 
 
+_ID_OR_OWNER_FIELDS = {
+    "id",
+    "owner_id",
+    "user_id",
+    "tenant_id",
+    "author_id",
+    "creator_id",
+    "created_by",
+}
+_NUMERIC_FIELD_HINTS = ("amount", "price", "count", "total")
+
+
+def _build_write_payload(
+    cell: dict[str, Any],
+    facts: dict[str, Any] | None = None,
+    secret: str = "snitch-probe",
+) -> dict[str, Any] | None:
+    """Build a minimal valid JSON request body for write cells from facts.json models."""
+    method = str(cell.get("method", "")).upper()
+    if method not in ("POST", "PUT", "PATCH"):
+        return None
+    if _is_role_bfla_cell(cell):
+        return {"role": "admin"}
+
+    obj_name = cell.get("object")
+    route_path = cell.get("route")
+    models_by_name = {
+        m["name"]: m
+        for m in ((facts or {}).get("models") or [])
+        if isinstance(m, dict) and m.get("name")
+    }
+
+    target_model = None
+    for route_entry in (facts or {}).get("routes") or []:
+        if (
+            isinstance(route_entry, dict)
+            and route_entry.get("route") == route_path
+            and str(route_entry.get("method", "")).upper() == method
+        ):
+            req_model_name = route_entry.get("request_model")
+            if req_model_name and req_model_name in models_by_name:
+                target_model = models_by_name[req_model_name]
+                break
+
+    if target_model is None and obj_name in models_by_name:
+        target_model = models_by_name[obj_name]
+
+    if target_model is not None:
+        payload: dict[str, Any] = {}
+        for field in target_model.get("fields") or []:
+            field_name = str(field)
+            if field_name in _ID_OR_OWNER_FIELDS:
+                continue
+            if any(hint in field_name.lower() for hint in _NUMERIC_FIELD_HINTS):
+                payload[field_name] = 1
+            else:
+                payload[field_name] = secret
+        if payload:
+            return payload
+
+    if obj_name == "Invoice":
+        return {"amount": 1, "note": secret}
+    return None
+
+
+def _find_create_route_for_object(
+    obj_name: str,
+    all_cells: list[dict[str, Any]] | None,
+    facts: dict[str, Any] | None,
+) -> str | None:
+    """Find a non-parameterized POST creation endpoint for obj_name."""
+    for route_entry in (facts or {}).get("routes") or []:
+        if (
+            isinstance(route_entry, dict)
+            and route_entry.get("object") == obj_name
+            and str(route_entry.get("method", "")).upper() == "POST"
+            and not (route_entry.get("path_params") or [])
+        ):
+            return str(route_entry["route"])
+    for cell in all_cells or []:
+        if (
+            cell.get("object") == obj_name
+            and str(cell.get("method", "")).upper() == "POST"
+            and "{" not in str(cell.get("route", ""))
+        ):
+            return str(cell["route"])
+    return None
+
+
+def _plant_extra_object(
+    obj_name: str,
+    active_client: httpx.Client,
+    session: Any,
+    all_cells: list[dict[str, Any]] | None,
+    facts: dict[str, Any] | None,
+) -> PlantedObject | None:
+    """Create a fresh planted object for obj_name as owner with a MARKER secret."""
+    owner_account = session.accounts.get("owner")
+    if owner_account is None:
+        return None
+    create_route = _find_create_route_for_object(obj_name, all_cells, facts)
+    if create_route is None and obj_name == "Invoice":
+        create_route = "/invoices"
+    if create_route is None:
+        return None
+
+    secret = new_marker()
+    payload = _build_write_payload(
+        {"object": obj_name, "method": "POST", "route": create_route},
+        facts=facts,
+        secret=secret,
+    )
+    if payload is None:
+        return None
+
+    try:
+        resp = active_client.post(
+            _resolve_path(create_route),
+            json=payload,
+            headers=owner_account.headers,
+        )
+    except httpx.HTTPError:
+        return None
+    if resp.status_code not in (200, 201) or secret not in resp.text:
+        return None
+    try:
+        data = resp.json()
+        obj_id = int(data["id"])
+    except (ValueError, KeyError, TypeError):
+        return None
+    return PlantedObject(object=obj_name, id=obj_id, owner_role="owner", secret=secret)
+
+
 def _execute_cell(
     cell: dict[str, Any],
     session: Any,
     normalized_url: str,
     active_client: httpx.Client,
     all_cells: list[dict[str, Any]] | None = None,
+    facts: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], bool | None, str, str]:
     """Execute one matrix cell against the target app and return response, change flag, curl, secret."""
     role = cell["role"]
@@ -597,16 +806,19 @@ def _execute_cell(
 
     target_obj = session.objects.get(cell["object"])
     owner_acc = session.accounts.get("owner")
+    other_acc = session.accounts.get("other")
     if target_obj is not None:
         cell_secret = target_obj.secret
-    elif cell["object"] == "User" and owner_acc is not None and owner_acc.email:
-        cell_secret = owner_acc.email
+    elif cell["object"] == "User":
+        canary_acc = other_acc if role == "owner" else owner_acc
+        cell_secret = canary_acc.email if canary_acc is not None and canary_acc.email else ""
     else:
         cell_secret = ""
 
     user_or_token = None if role == "anon" else session.accounts.get(role)
 
     if not has_path_params:
+        payload = _build_write_payload(cell, facts=facts)
         resolved_path = _resolve_path(cell["route"])
         resp = send(
             token=user_or_token,
@@ -614,6 +826,7 @@ def _execute_cell(
             path=cell["route"],
             base_url=normalized_url,
             client=active_client,
+            json=payload,
         )
         object_changed: bool | None = (
             None if (is_write_method(method) and resp["status"] in (200, 201, 204)) else False
@@ -624,6 +837,7 @@ def _execute_cell(
             method,
             role,
             has_auth=user_or_token is not None,
+            json_body=payload,
         )
         return resp, object_changed, curl_cmd, cell_secret
 
@@ -632,6 +846,9 @@ def _execute_cell(
 
     cell_secret = target_obj.secret
     resolved_path = _resolve_path(cell["route"], object_id=target_obj.id)
+    write_payload = (
+        _build_write_payload(cell, facts=facts) if method in ("PUT", "PATCH") else None
+    )
     resp = send(
         token=user_or_token,
         method=method,
@@ -639,6 +856,7 @@ def _execute_cell(
         object_id=target_obj,
         base_url=normalized_url,
         client=active_client,
+        json=write_payload,
     )
     object_changed = False
     if is_write_method(method) and resp["status"] in (200, 201, 204):
@@ -661,6 +879,7 @@ def _execute_cell(
         method,
         role,
         has_auth=user_or_token is not None,
+        json_body=write_payload,
     )
     return resp, object_changed, curl_cmd, cell_secret
 
@@ -673,10 +892,14 @@ def run_engine(
     admin_password: str | None = None,
     facts_file: str | None = None,
     facts: dict[str, Any] | None = None,
+    matrix_file: str | None = None,
+    intended_matrix: list[dict[str, Any]] | None = None,
+    use_inference: bool = False,
+    repo_path: str | None = None,
     max_concurrency: int = 50,
     cell_timeout: float = DEFAULT_CELL_TIMEOUT,
 ) -> list[dict[str, Any]]:
-    """Provision users + secret, build cells from facts.json, send live HTTP requests, and write results.json."""
+    """Provision users + secret, load intended_matrix or facts cells, run in parallel, and write results.json."""
     print("Initialization of core")
     normalized_url = _normalize_base_url(base_url)
 
@@ -684,11 +907,22 @@ def run_engine(
     active_client = client
 
     try:
+        cells, loaded_facts = _load_cells_for_run(
+            output_file=output_file,
+            facts=facts,
+            facts_file=facts_file,
+            intended_matrix=intended_matrix,
+            matrix_file=matrix_file,
+            use_inference=use_inference,
+            repo_path=repo_path,
+        )
+
         if active_client is None:
             owned_client, session = _open_target_session(
                 normalized_url,
                 admin_email=admin_email,
                 admin_password=admin_password,
+                facts=loaded_facts,
             )
             active_client = owned_client
         else:
@@ -696,21 +930,56 @@ def run_engine(
                 active_client,
                 admin_email=admin_email,
                 admin_password=admin_password,
+                facts=loaded_facts,
             )
 
         output_dir = os.path.dirname(output_file)
         seed_path = os.path.join(output_dir, "seed.json") if output_dir else "seed.json"
         write_seed_json(session, seed_path)
 
-        cells = _load_cells_for_run(
-            output_file=output_file,
-            facts=facts,
-            facts_file=facts_file,
-        )
+        # Seed any non-User object in cells that has a POST create route in facts.json.
+        for obj_name in dict.fromkeys(c.get("object") for c in cells if c.get("object")):
+            if obj_name in session.objects or obj_name == "User":
+                continue
+            if _find_create_route_for_object(obj_name, cells, loaded_facts) is not None:
+                planted = _plant_extra_object(
+                    obj_name, active_client, session, cells, loaded_facts
+                )
+                if planted is not None:
+                    session.objects[obj_name] = planted
+
+        delete_indices_by_object: dict[str, list[int]] = {}
+        for i, c in enumerate(cells):
+            if str(c.get("method", "")).upper() == "DELETE" and c.get("object"):
+                delete_indices_by_object.setdefault(str(c["object"]), []).append(i)
+        last_delete_by_object = {
+            obj: cells[idxs[-1]]
+            for obj, idxs in delete_indices_by_object.items()
+            if len(idxs) > 1
+        }
+
         def run_one_cell(cell: dict[str, Any]) -> dict[str, Any]:
             cell_session = session
+            method = str(cell.get("method", "")).upper()
+            obj_name = str(cell.get("object") or "")
+            last_delete_cell = last_delete_by_object.get(obj_name)
             if (
-                is_write_method(cell["method"])
+                last_delete_cell is not None
+                and method == "DELETE"
+                and str(cell.get("intended", "")).upper() == "ALLOW"
+                and cell.get("role") in ("owner", "admin")
+                and cell is not last_delete_cell
+            ):
+                # Give ALLOW DELETE cells before the final DELETE their own planted object
+                # so later DELETE cells don't hit an already-deleted shared object.
+                fresh_obj = _plant_extra_object(
+                    obj_name, active_client, session, cells, loaded_facts
+                )
+                if fresh_obj is None:
+                    return unknown_result(cell)
+                cell_session = replace(session, objects={**session.objects, obj_name: fresh_obj})
+            if (
+                is_write_method(method)
                 and cell["role"] == "other"
                 and not _is_role_bfla_cell(cell)  # those create their own throw-away user
             ):
@@ -718,9 +987,14 @@ def run_engine(
                 actor = _create_isolated_user(active_client, session, "other")
                 if actor is None:
                     return unknown_result(cell)
-                cell_session = replace(session, accounts={**session.accounts, "other": actor})
+                cell_session = replace(cell_session, accounts={**cell_session.accounts, "other": actor})
             resp, object_changed, curl_cmd, cell_secret = _execute_cell(
-                cell, cell_session, normalized_url, active_client, all_cells=cells
+                cell,
+                cell_session,
+                normalized_url,
+                active_client,
+                all_cells=cells,
+                facts=loaded_facts,
             )
             return evaluate_cell(
                 cell=cell,
