@@ -66,6 +66,12 @@
   .dot.BREACH { background: var(--breach); }
   .dot.SAFE { background: var(--safe); }
   .dot.UNKNOWN { background: var(--unknown); }
+  .dot.PENDING { background: transparent; border: 1.5px dashed var(--muted); }
+  .live-dot {
+    display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+    background: var(--breach); margin-right: 6px; vertical-align: 1px;
+  }
+  .live-dot.done { background: var(--safe); }
 
   .table-wrap {
     overflow-x: auto; background: var(--surface);
@@ -105,6 +111,24 @@
     color: var(--muted); justify-content: center;
   }
   .cell[aria-pressed="true"] { box-shadow: 0 0 0 2px var(--focus) inset; }
+  .cell.PENDING {
+    background: transparent; border: 1px dashed var(--border); cursor: default;
+    color: var(--muted); justify-content: center;
+  }
+  .cell.PENDING .verdict { color: var(--muted); font-weight: 500; letter-spacing: 0; }
+  .cell.flip { animation: flip 420ms cubic-bezier(.2,.8,.2,1); }
+  @keyframes flip {
+    0% { transform: scale(.9); opacity: .2; }
+    60% { transform: scale(1.03); opacity: 1; }
+    100% { transform: scale(1); }
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .cell.PENDING { animation: waiting 1.4s ease-in-out infinite; }
+    @keyframes waiting { 50% { opacity: .45; } }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .cell.flip { animation: none; }
+  }
 
   .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 16px 0 0; color: var(--muted); font-size: 14px; }
   .controls label.file {

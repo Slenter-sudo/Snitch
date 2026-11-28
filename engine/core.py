@@ -3,7 +3,7 @@ import os
 import sys
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from dataclasses import replace
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -902,6 +902,16 @@ def _execute_cell(
     return resp, object_changed, curl_cmd, cell_secret
 
 
+_PLAN_KEYS = ("object", "action", "route", "method", "role", "intended", "reason", "confidence")
+
+
+def _plan_entry(cell: dict[str, Any]) -> dict[str, Any]:
+    """A cell as the live page draws it before it is tested."""
+    entry = {k: cell[k] for k in _PLAN_KEYS if k in cell}
+    entry["method"] = str(entry.get("method", "")).upper()
+    return entry
+
+
 def run_engine(
     output_file: str = "output/results.json",
     base_url: str = "http://localhost:8000",
@@ -916,8 +926,17 @@ def run_engine(
     repo_path: str | None = None,
     max_concurrency: int = 50,
     cell_timeout: float = DEFAULT_CELL_TIMEOUT,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> list[dict[str, Any]]:
-    """Provision users + secret, load intended_matrix or facts cells, run in parallel, and write results.json."""
+    """Provision users + secret, load intended_matrix or facts cells, run in parallel, and write results.json.
+
+    on_event (optional) gets live progress for the results page: see engine/live.py.
+    """
+
+    def emit(event: dict[str, Any]) -> None:
+        if on_event is not None:
+            on_event(event)
+
     print("Initialization of core")
     normalized_url = _normalize_base_url(base_url)
 
@@ -935,6 +954,7 @@ def run_engine(
             repo_path=repo_path,
         )
 
+        emit({"type": "status", "text": "Creating test users and planting secrets"})
         if active_client is None:
             owned_client, session = _open_target_session(
                 normalized_url,
@@ -1039,9 +1059,16 @@ def run_engine(
                 result["unknown_reason"] = resp["unknown_reason"]
             return result
 
+        emit({"type": "plan", "cells": [_plan_entry(c) for c in cells]})
+        emit({"type": "status", "text": f"Testing {len(cells)} cells"})
+
         # All cells in parallel (max 50 at once), reads first, then writes.
         results = run_blocking_cells(
-            cells, run_one_cell, max_concurrency=max_concurrency, cell_timeout=cell_timeout
+            cells,
+            run_one_cell,
+            max_concurrency=max_concurrency,
+            cell_timeout=cell_timeout,
+            on_result=lambda idx, result: emit({"type": "result", "index": idx, "result": result}),
         )
     finally:
         if owned_client is not None:
@@ -1059,6 +1086,7 @@ def run_engine(
     breaches = sum(1 for item in results if item["breach"])
     print(f"The {output_file} file records {len(results)} cells ({breaches} BREACH)")
     print(f"Coverage: {coverage_line(coverage)}")
+    emit({"type": "done", "coverage": coverage})
     for item in coverage["unmapped"]:
         print(f"  unmapped: {item['method']} {item['route']} ({item['reason']})")
     print("Well done. Core is working")

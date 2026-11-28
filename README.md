@@ -88,6 +88,14 @@ On Windows this setting stays on in that window. To go back to the vulnerable ve
 
 Run the scan from step 3 again. Now it should say `0 breaches`, and after a page reload the red square is green.
 
+**Live version (for the demo).** Add `--live` to the scan command from step 3:
+
+```bash
+python cli.py run --repo . --url http://127.0.0.1:8000 --output output --admin-email admin@demo.local --admin-password admin-demo-pass --live
+```
+
+It prints a link (http://127.0.0.1:8765/viewer/?live=1) and waits until you open it. Then every square starts as "testing…" and turns red, green or grey as soon as its result is ready. No separate `http.server` is needed. Results are shown 0.15 s apart so you can watch the grid fill up; `--pace 0` shows the real speed. Add `--open` to open the browser by itself, and `--live-port` if 8765 is taken. Press Ctrl+C to stop.
+
 ## What is in the repo
 
 - `cli.py` runs the whole scan.

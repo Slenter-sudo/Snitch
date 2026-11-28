@@ -1,7 +1,8 @@
 # Matrix viewer
 
-A static page (HTML + JS, no build step, no WebSocket yet) that reads `results.json`
-and draws the authorization matrix: rows are object × action, columns are roles.
+A static page (HTML + JS, no build step) that reads `results.json` and draws the
+authorization matrix: rows are object × action, columns are roles. It can also follow
+a running scan live over a WebSocket (see "Live" below).
 
 - **Red (BREACH)**: access that should be blocked really happened.
 - **Green (SAFE)**: the result matched the intention.
@@ -34,6 +35,18 @@ not in the grid, with the reason. Grey cells show why they are grey.
 You can also click **Open results.json…** or drop files on the page. Pick
 `results.json` and `coverage.json` together to get the unmapped list. That works
 even when the page is opened straight from disk.
+
+## Live
+
+`python cli.py run ... --live` starts a small server on 127.0.0.1:8765 that serves this
+page and a WebSocket at `/ws`, and prints http://127.0.0.1:8765/viewer/?live=1. With
+`?live=1` the page draws every cell as "testing…" and flips each one to red, green or
+grey as soon as its result arrives. Reloading the page replays the scan so far. When
+the scan ends the coverage line appears and the result is saved to `output/results.json`
+as usual, so opening a saved `results.json` still works the same way.
+
+The live server serves only this page, `results.json` and `coverage.json`, never the
+rest of the repo. The messages it sends are described at the top of `engine/live.py`.
 
 ## Security
 

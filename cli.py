@@ -1,6 +1,8 @@
 import argparse
 import os
 import sys
+import time
+import webbrowser
 
 import httpx
 
@@ -9,6 +11,7 @@ if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 from engine.core import run_engine
+from engine.live import DEFAULT_LIVE_PORT, DEFAULT_PACE, LiveFeed, LiveServer
 from extractor.parser import extract_from_repo
 from inference.agent import InferenceError, infer_intended_matrix
 from provisioner.core import ProvisionError
@@ -40,6 +43,28 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional admin password for testing admin-only cells",
     )
+    run_parser.add_argument(
+        "--live",
+        action="store_true",
+        help="Show the matrix filling up live in the browser while the scan runs",
+    )
+    run_parser.add_argument(
+        "--live-port",
+        type=int,
+        default=DEFAULT_LIVE_PORT,
+        help=f"Port for the live page on 127.0.0.1 (default: {DEFAULT_LIVE_PORT})",
+    )
+    run_parser.add_argument(
+        "--pace",
+        type=float,
+        default=DEFAULT_PACE,
+        help=f"Seconds between cells on the live page (default: {DEFAULT_PACE}; 0 = real speed)",
+    )
+    run_parser.add_argument(
+        "--open",
+        action="store_true",
+        help="With --live: open the live page in the default browser",
+    )
     return parser
 
 
@@ -52,34 +77,85 @@ def main() -> None:
 
     args = parser.parse_args()
     if args.command == "run":
-        os.makedirs(args.output, exist_ok=True)
-        print("Initialization")
-        print(f"Target repository: {args.repo}")
-        print(f"Application URL: {args.url}")
-        print(f"Output directory: {args.output}")
+        if args.live:
+            run_live(args)
+        else:
+            run_scan(args)
 
-        facts_path = os.path.join(args.output, "facts.json")
-        matrix_path = os.path.join(args.output, "intended_matrix.json")
-        results_path = os.path.join(args.output, "results.json")
 
-        extract_from_repo(args.repo, output_file=facts_path)
-        try:
-            infer_intended_matrix(facts_path, output_file=matrix_path)
-            results = run_engine(
-                output_file=results_path,
-                base_url=args.url,
-                admin_email=args.admin_email,
-                admin_password=args.admin_password,
-                repo_path=args.repo,
-                facts_file=facts_path,
-                matrix_file=matrix_path,
-            )
-        except (InferenceError, ProvisionError, RuntimeError, httpx.HTTPError) as exc:
-            print(f"Error: {exc}", file=sys.stderr)
+def run_scan(args: argparse.Namespace, feed: LiveFeed | None = None) -> bool:
+    """One scan: code -> facts.json -> intended_matrix.json -> results.json. True if it worked."""
+
+    def status(text: str) -> None:
+        if feed is not None:
+            feed.publish({"type": "status", "text": text})
+
+    os.makedirs(args.output, exist_ok=True)
+    print("Initialization")
+    print(f"Target repository: {args.repo}")
+    print(f"Application URL: {args.url}")
+    print(f"Output directory: {args.output}")
+
+    facts_path = os.path.join(args.output, "facts.json")
+    matrix_path = os.path.join(args.output, "intended_matrix.json")
+    results_path = os.path.join(args.output, "results.json")
+
+    status("Reading the code")
+    extract_from_repo(args.repo, output_file=facts_path)
+    try:
+        status("Deciding who should be allowed to do what")
+        infer_intended_matrix(facts_path, output_file=matrix_path)
+        results = run_engine(
+            output_file=results_path,
+            base_url=args.url,
+            admin_email=args.admin_email,
+            admin_password=args.admin_password,
+            repo_path=args.repo,
+            facts_file=facts_path,
+            matrix_file=matrix_path,
+            on_event=feed.publish if feed is not None else None,
+        )
+    except (InferenceError, ProvisionError, RuntimeError, httpx.HTTPError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        if feed is None:
             sys.exit(1)
+        feed.publish({"type": "error", "message": str(exc)})
+        return False
 
-        breaches = sum(1 for item in results if item["breach"])
-        print(f"Done: {len(results)} cells checked, {breaches} breaches written to {results_path}")
+    breaches = sum(1 for item in results if item["breach"])
+    print(f"Done: {len(results)} cells checked, {breaches} breaches written to {results_path}")
+    return True
+
+
+def run_live(args: argparse.Namespace) -> None:
+    """Start the live page, wait until it is open, run the scan, keep the page up."""
+    feed = LiveFeed(pace=max(args.pace, 0.0))
+    server = LiveServer(feed, output_dir=os.path.abspath(args.output), port=args.live_port)
+    try:
+        server.start()
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    ok = False
+    print(f"Live page: {server.url}")
+    if args.open:
+        webbrowser.open(server.url)
+    try:
+        print("Waiting for the live page to open... (Ctrl+C to stop)")
+        while not feed.wait_for_page(timeout=0.5):
+            pass
+        ok = run_scan(args, feed)
+        feed.wait_until_shown()
+        print(f"Live page stays open at {server.url} (Ctrl+C to stop)")
+        while True:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        print("\nStopping the live page.")
+    finally:
+        server.stop()
+    if not ok:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
