@@ -121,12 +121,13 @@ def test_each_user_owns_one_invoice_with_its_own_secret(client):
     seeds = seed_map(session)
 
     assert [s["owner"] for s in seeds] == ["owner", "other"]
-    assert len({s["invoice_id"] for s in seeds}) == 2
+    assert all(s["object"] == "Invoice" for s in seeds)
+    assert len({s["id"] for s in seeds}) == 2
     assert len({s["secret"] for s in seeds}) == 2
     for s in seeds:
         assert re.fullmatch(r"MARKER-[0-9a-f]{6}", s["secret"])
         # The invoice really exists in the app and its own owner sees the secret.
-        reply = client.get(f"/invoices/{s['invoice_id']}", headers=session.headers(s["owner"]))
+        reply = client.get(f"/invoices/{s['id']}", headers=session.headers(s["owner"]))
         assert reply.status_code == 200
         assert s["secret"] in reply.text
     # The matrix's "owner" object is still the owner's invoice.
@@ -140,7 +141,7 @@ def test_seed_json_is_saved_without_tokens(client, tmp_path):
 
     data = json.loads(path.read_text(encoding="utf-8"))
     assert data == seed_map(session)
-    assert all(set(item) == {"invoice_id", "owner", "secret"} for item in data)
+    assert all(set(item) == {"object", "id", "owner", "secret"} for item in data)
     text = path.read_text(encoding="utf-8")
     for token in session.tokens.values():
         assert token not in text
@@ -264,3 +265,103 @@ def test_provision_uses_post_routes_from_facts_when_no_invoices_route_exists():
     assert [s.owner_role for s in session.seeds] == ["owner", "other"]
     assert all(s.secret.startswith("MARKER-") for s in session.seeds)
     assert session.objects["Note"].secret == session.seeds[0].secret
+    seeds = seed_map(session)
+    assert all(set(item) == {"object", "id", "owner", "secret"} for item in seeds)
+    assert all(item["object"] == "Note" for item in seeds)
+
+
+def test_failing_object_in_facts_is_skipped_without_aborting_scan(tmp_path):
+    from engine.core import run_engine
+
+    user_seq = 0
+    note_seq = 0
+    notes: dict[int, dict[str, object]] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal user_seq, note_seq
+        path = request.url.path
+        method = request.method.upper()
+        if method == "POST" and path == "/signup":
+            user_seq += 1
+            return httpx.Response(200, json={"id": user_seq})
+        if method == "POST" and path == "/login":
+            return httpx.Response(200, json={"token": f"tok-{user_seq}"})
+        if method == "POST" and path == "/comments":
+            return httpx.Response(422, json={"detail": "Enum field required"})
+        if method == "POST" and path == "/notes":
+            body = json.loads(request.content.decode("utf-8"))
+            note_seq += 1
+            notes[note_seq] = {"id": note_seq, "owner_id": user_seq, "body": body["body"]}
+            return httpx.Response(201, json=notes[note_seq])
+        if method == "GET" and path.startswith("/notes/"):
+            note_id = int(path.split("/")[2])
+            note = notes.get(note_id)
+            if not note:
+                return httpx.Response(404, json={"detail": "Not Found"})
+            return httpx.Response(200, json=note)
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    mixed_facts = {
+        "models": [
+            {"name": "Comment", "fields": ["id", "owner_id", "kind"], "ownership_field": "owner_id"},
+            {"name": "Note", "fields": ["id", "owner_id", "body"], "ownership_field": "owner_id"},
+        ],
+        "routes": [
+            {
+                "route": "/comments",
+                "method": "POST",
+                "object": "Comment",
+                "path_params": [],
+                "request_model": None,
+                "requires_auth": True,
+                "guards": ["get_current_user"],
+                "ownership_field": "owner_id",
+            },
+            {
+                "route": "/comments/{id}",
+                "method": "GET",
+                "object": "Comment",
+                "path_params": ["id"],
+                "request_model": None,
+                "requires_auth": True,
+                "guards": ["get_current_user"],
+                "ownership_field": "owner_id",
+            },
+            {
+                "route": "/notes",
+                "method": "POST",
+                "object": "Note",
+                "path_params": [],
+                "request_model": None,
+                "requires_auth": True,
+                "guards": ["get_current_user"],
+                "ownership_field": "owner_id",
+            },
+            {
+                "route": "/notes/{id}",
+                "method": "GET",
+                "object": "Note",
+                "path_params": ["id"],
+                "request_model": None,
+                "requires_auth": True,
+                "guards": ["get_current_user"],
+                "ownership_field": "owner_id",
+            },
+        ],
+    }
+
+    results_path = tmp_path / "results.json"
+    with httpx.Client(base_url="http://mixed.test", transport=httpx.MockTransport(handler)) as c:
+        results = run_engine(output_file=str(results_path), client=c, facts=mixed_facts)
+
+    comment_cells = [r for r in results if r["object"] == "Comment"]
+    assert len(comment_cells) == 3
+    assert all(r["status"] == "UNKNOWN" for r in comment_cells)
+
+    note_other = next(r for r in results if r["object"] == "Note" and r["role"] == "other")
+    assert note_other["status"] == "BREACH"
+    assert note_other["secret_found"] is True
+
+    seed_data = json.loads((tmp_path / "seed.json").read_text(encoding="utf-8"))
+    assert len(seed_data) == 2
+    assert all(item["object"] == "Note" and "id" in item for item in seed_data)

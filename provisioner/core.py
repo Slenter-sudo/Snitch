@@ -8,8 +8,8 @@ so no account is made by hand and nothing touches the app's database directly.
         session.tokens            # {"owner": "...", "other": "..."} (+ "admin" if given)
         session.headers("other")  # {"Authorization": "Bearer ..."}
         session.objects["Invoice"].secret   # "MARKER-1a2b3c", only the owner should see it
-        session.seeds             # one planted invoice per user (owner AND other)
-        write_seed_json(session, "output/seed.json")  # [{invoice_id, owner, secret}, ...]
+        session.seeds             # one planted object per user
+        write_seed_json(session, "output/seed.json")  # [{object, id, owner, secret}, ...]
 
 Write cells (PUT/PATCH/DELETE/POST) change state: a BFLA test can make "other" an admin,
 and a DELETE removes the planted invoice. So each write cell gets its own throw-away
@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import sys
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Iterable
@@ -179,7 +180,7 @@ def _create_routes_from_facts(facts: dict[str, Any] | None) -> list[tuple[str, s
         return [("Invoice", "/invoices")]
 
     targets: list[tuple[str, str]] = []
-    seen_objects: set[str] = set()
+    seen_targets: set[tuple[str, str]] = set()
     references_invoice = False
 
     for route_entry in facts.get("routes") or []:
@@ -200,9 +201,10 @@ def _create_routes_from_facts(facts: dict[str, Any] | None) -> list[tuple[str, s
             or route_path.rstrip("/") in _AUTH_ROUTES
         ):
             continue
-        if obj_name not in seen_objects:
-            seen_objects.add(obj_name)
-            targets.append((str(obj_name), route_path))
+        key = (str(obj_name), route_path)
+        if key not in seen_targets:
+            seen_targets.add(key)
+            targets.append(key)
 
     if targets:
         return targets
@@ -332,20 +334,31 @@ def provision(
 
     facts_dict = _coerce_facts(facts)
     for obj_name, create_route in _create_routes_from_facts(facts_dict):
-        owner_seed = plant_object(
-            client,
-            session.accounts["owner"],
-            object_name=obj_name,
-            route=create_route,
-            facts=facts_dict,
-        )
-        other_seed = plant_object(
-            client,
-            session.accounts["other"],
-            object_name=obj_name,
-            route=create_route,
-            facts=facts_dict,
-        )
+        if obj_name in session.objects:
+            continue
+        try:
+            owner_seed = plant_object(
+                client,
+                session.accounts["owner"],
+                object_name=obj_name,
+                route=create_route,
+                facts=facts_dict,
+            )
+            other_seed = plant_object(
+                client,
+                session.accounts["other"],
+                object_name=obj_name,
+                route=create_route,
+                facts=facts_dict,
+            )
+        except ProvisionError as exc:
+            if facts_dict is None:
+                raise
+            print(
+                f"Warning: skipping provisioning for {obj_name} ({create_route}): {exc}",
+                file=sys.stderr,
+            )
+            continue
         session.seeds.extend((owner_seed, other_seed))
         # The matrix's "owner" object: what "other" must NOT be able to read or delete.
         session.objects[obj_name] = owner_seed
@@ -357,12 +370,17 @@ def provision(
 
 
 def seed_map(session: Session) -> list[dict[str, Any]]:
-    """[{invoice_id, owner, secret}, ...]: which user owns which planted object and secret.
+    """[{object, id, owner, secret}, ...]: which user owns which planted object and secret.
 
     No tokens or passwords here, so it is safe to save.
     """
     return [
-        {"invoice_id": seed.id, "owner": seed.owner_role, "secret": seed.secret}
+        {
+            "object": seed.object,
+            "id": seed.id,
+            "owner": seed.owner_role,
+            "secret": seed.secret,
+        }
         for seed in session.seeds
     ]
 
