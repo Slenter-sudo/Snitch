@@ -21,13 +21,12 @@ REQUIRED_CELL_KEYS = {
 DEFAULT_MODEL = "gpt-4o-mini"
 LOW_CONFIDENCE_THRESHOLD = 0.7
 VERIFY_TAG = "[verify]"
+AUTHOR_OWNERSHIP_FIELDS = ("author_id", "creator_id", "created_by")
 DIRECT_OWNERSHIP_CANDIDATES = (
     "owner_id",
     "user_id",
     "tenant_id",
-    "author_id",
-    "creator_id",
-    "created_by",
+    *AUTHOR_OWNERSHIP_FIELDS,
 )
 
 _ENV_PATH = os.path.join(
@@ -483,6 +482,12 @@ def _decide_cell_policy(row: dict[str, Any], role: str) -> tuple[str, str, float
                     f"{VERIFY_TAG} {obj_name} appears owned via {ownership_parent}, so another user likely should not {action} someone else's {obj_name}.",
                     0.60,
                 )
+            if method == "GET" and ownership_field in AUTHOR_OWNERSHIP_FIELDS:
+                return (
+                    "DENY",
+                    f"{VERIFY_TAG} {obj_name} has {ownership_field}, so reading another user's {obj_name} may be restricted or public.",
+                    0.60,
+                )
             return (
                 "DENY",
                 f"{obj_name} has {ownership_field}, so another user must not {action} someone else's {obj_name}.",
@@ -556,7 +561,7 @@ def _backfill_missing_cells(
                         "method": row["method"],
                         "role": role,
                         "intended": intended,
-                        "reason": reason,
+                        "reason": f"{reason} [heuristic fallback]",
                         "confidence": confidence,
                     }
                 )
@@ -634,7 +639,8 @@ def _call_llm_for_matrix(
         "3) Administrative, privilege-management, or moderation operations and admin-scoped endpoints "
         "should ALLOW admin only and DENY owner, other, and anon. "
         "4) Calibrate confidence: use >= 0.90 when guards or direct ownership_field are explicit; "
-        "use < 0.70 (e.g. 0.55-0.65) and prefix reason with \"[verify]\" whenever ownership is inferred indirectly through a parent model (ownership_parent) "
+        "use < 0.70 (e.g. 0.55-0.65) and prefix reason with \"[verify]\" whenever ownership is inferred indirectly through a parent model (ownership_parent), "
+        "for GET as other on authored content models (author_id/creator_id/created_by) where reading might be public, "
         "or when static facts do not confirm whether admin may mutate or delete a user-owned resource without an explicit admin guard, while still setting intended to ALLOW or DENY so the cell is tested."
     )
     user_payload = {

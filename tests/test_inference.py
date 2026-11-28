@@ -194,6 +194,15 @@ def test_inference_retries_backfills_and_falls_back_gracefully(
     assert len(still_partial_client.completions.calls) == 2
     assert len(backfilled) == 20
     assert "with heuristic fallback for missing cells" in out
+    backfilled_cell = next(
+        c for c in backfilled if (c["object"], c["action"], c["role"]) == ("User", "list", "anon")
+    )
+    assert "[heuristic fallback]" in backfilled_cell["reason"]
+    assert all(
+        "[heuristic fallback]" not in c["reason"]
+        for c in backfilled
+        if (c["object"], c["action"], c["role"]) != ("User", "list", "anon")
+    )
 
     # 3. If LLM emits garbage JSON when require_llm=False, fall back to heuristic rules cleanly.
     broken_client = _FakeLLMClient("not-json")
@@ -311,6 +320,15 @@ def test_inference_handles_ownership_through_parent() -> None:
                 "guards": ["get_current_user"],
                 "ownership_field": None,
             },
+            {
+                "route": "/comments/{id}",
+                "method": "DELETE",
+                "object": "Comment",
+                "path_params": ["id"],
+                "requires_auth": True,
+                "guards": ["get_current_user"],
+                "ownership_field": None,
+            },
         ],
     }
 
@@ -346,8 +364,14 @@ def test_inference_handles_ownership_through_parent() -> None:
         assert by_key[(obj, action, "admin")]["intended"] == "ALLOW"
 
     assert by_key[("Comment", "read", "other")]["intended"] == "DENY"
-    assert by_key[("Comment", "read", "other")]["confidence"] == 0.96
+    assert by_key[("Comment", "read", "other")]["confidence"] == 0.60
+    assert by_key[("Comment", "read", "other")]["confidence"] < LOW_CONFIDENCE_THRESHOLD
+    assert VERIFY_TAG in by_key[("Comment", "read", "other")]["reason"]
     assert "author_id" in by_key[("Comment", "read", "other")]["reason"]
+
+    assert by_key[("Comment", "delete", "other")]["intended"] == "DENY"
+    assert by_key[("Comment", "delete", "other")]["confidence"] == 0.96
+    assert "author_id" in by_key[("Comment", "delete", "other")]["reason"]
 
 
 def test_inference_flags_low_confidence_cells_with_verify_tag(
