@@ -200,3 +200,67 @@ def test_missing_admin_role_is_clear_for_the_engine(client):
     assert not session.has_role("admin")
     with pytest.raises(ProvisionError, match="no 'admin' account"):
         session.headers("admin")
+
+
+def test_provision_uses_post_routes_from_facts_when_no_invoices_route_exists():
+    user_seq = 0
+    note_seq = 0
+    notes: dict[int, dict[str, object]] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal user_seq, note_seq
+        path = request.url.path
+        method = request.method.upper()
+        if path.startswith("/invoices"):
+            return httpx.Response(404, json={"detail": "Not Found"})
+        if method == "POST" and path == "/signup":
+            user_seq += 1
+            return httpx.Response(200, json={"id": user_seq})
+        if method == "POST" and path == "/login":
+            return httpx.Response(200, json={"token": f"tok-{user_seq}"})
+        if method == "POST" and path == "/notes":
+            body = json.loads(request.content.decode("utf-8"))
+            note_seq += 1
+            notes[note_seq] = {"id": note_seq, "owner_id": user_seq, "body": body["body"]}
+            return httpx.Response(201, json=notes[note_seq])
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    notes_facts = {
+        "models": [
+            {"name": "Note", "fields": ["id", "owner_id", "body"], "ownership_field": "owner_id"},
+            {"name": "User", "fields": ["id", "email", "role"], "ownership_field": None},
+        ],
+        "routes": [
+            {
+                "route": "/notes",
+                "method": "POST",
+                "object": "Note",
+                "path_params": [],
+                "request_model": None,
+                "requires_auth": True,
+                "guards": ["get_current_user"],
+                "ownership_field": "owner_id",
+            },
+            {
+                "route": "/notes/{id}",
+                "method": "GET",
+                "object": "Note",
+                "path_params": ["id"],
+                "request_model": None,
+                "requires_auth": True,
+                "guards": ["get_current_user"],
+                "ownership_field": "owner_id",
+            },
+        ],
+    }
+
+    with httpx.Client(base_url="http://notes.test", transport=httpx.MockTransport(handler)) as c:
+        session = provision(c, facts=notes_facts)
+
+    assert "Note" in session.objects
+    assert "Invoice" not in session.objects
+    assert len(session.seeds) == 2
+    assert [s.object for s in session.seeds] == ["Note", "Note"]
+    assert [s.owner_role for s in session.seeds] == ["owner", "other"]
+    assert all(s.secret.startswith("MARKER-") for s in session.seeds)
+    assert session.objects["Note"].secret == session.seeds[0].secret

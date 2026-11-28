@@ -401,7 +401,6 @@ def test_run_engine_generalizes_post_and_multi_delete_to_non_invoice_models(tmp_
     users: dict[str, dict] = {}
     docs: dict[int, dict] = {}
     uid_seq = 0
-    inv_seq = 0
     doc_seq = 0
 
     class Signup(BaseModel):
@@ -410,10 +409,6 @@ def test_run_engine_generalizes_post_and_multi_delete_to_non_invoice_models(tmp_
 
     class DocIn(BaseModel):
         title: str
-
-    class InvIn(BaseModel):
-        amount: float
-        note: str
 
     def current_user(authorization: str | None = Header(default=None)):
         if not authorization or not authorization.startswith("Bearer "):
@@ -439,12 +434,6 @@ def test_run_engine_generalizes_post_and_multi_delete_to_non_invoice_models(tmp_
         if body.email == "admin@test":
             return {"token": "tok-admin"}
         return {"token": users[body.email]["token"]}
-
-    @doc_app.post("/invoices")
-    def create_inv(body: InvIn, u=Depends(current_user)):
-        nonlocal inv_seq
-        inv_seq += 1
-        return {"id": inv_seq, "owner_id": u["id"], "amount": body.amount, "note": body.note}
 
     @doc_app.post("/documents")
     def create_doc(body: DocIn, u=Depends(current_user)):

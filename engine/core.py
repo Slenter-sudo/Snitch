@@ -221,6 +221,7 @@ def _load_facts_dict(
     output_file: str,
     facts: dict[str, Any] | None = None,
     facts_file: str | None = None,
+    repo_path: str | None = None,
 ) -> dict[str, Any] | None:
     """Load facts.json as a dict if available from memory, facts_file, or sibling facts.json."""
     if facts is not None:
@@ -228,6 +229,8 @@ def _load_facts_dict(
     if facts_file is not None and os.path.isfile(facts_file):
         with open(facts_file, "r", encoding="utf-8") as f:
             return json.load(f)
+    if repo_path is not None:
+        return None
     output_dir = os.path.dirname(output_file)
     default_facts_path = os.path.join(output_dir, "facts.json") if output_dir else "facts.json"
     if os.path.isfile(default_facts_path):
@@ -247,14 +250,19 @@ def _load_cells_for_run(
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     """Resolve test cells from intended_matrix, matrix_file, inference, or static facts.json."""
     target_repo = repo_path or REPO_ROOT
-    loaded_facts = _load_facts_dict(output_file, facts=facts, facts_file=facts_file)
+    output_dir = os.path.dirname(output_file)
+    default_facts_path = os.path.join(output_dir, "facts.json") if output_dir else "facts.json"
+    loaded_facts = _load_facts_dict(
+        output_file, facts=facts, facts_file=facts_file, repo_path=repo_path
+    )
+    if loaded_facts is None and repo_path is not None:
+        loaded_facts = extract_from_repo(target_repo, output_file=default_facts_path)
+
     if intended_matrix is not None:
         return validate_intended_matrix(intended_matrix), loaded_facts
     if matrix_file is not None:
         return load_intended_matrix(matrix_file), loaded_facts
 
-    output_dir = os.path.dirname(output_file)
-    default_facts_path = os.path.join(output_dir, "facts.json") if output_dir else "facts.json"
     if use_inference:
         if loaded_facts is None:
             loaded_facts = extract_from_repo(target_repo, output_file=default_facts_path)
@@ -268,9 +276,9 @@ def _load_cells_for_run(
     if facts_file is not None:
         return build_cells_from_facts(facts_file), loaded_facts
 
-    if not os.path.isfile(default_facts_path):
+    if loaded_facts is None:
         loaded_facts = extract_from_repo(target_repo, output_file=default_facts_path)
-    return build_cells_from_facts(default_facts_path), loaded_facts
+    return build_cells_from_facts(loaded_facts), loaded_facts
 
 
 def is_write_method(method: str) -> bool:
@@ -392,6 +400,7 @@ def _open_target_session(
     normalized_url: str,
     admin_email: str | None = None,
     admin_password: str | None = None,
+    facts: dict[str, Any] | None = None,
 ) -> tuple[httpx.Client, Any]:
     """Connect to the running target HTTP server (trying 127.0.0.1 for localhost) or fail loudly."""
     for candidate_url in _candidate_urls(normalized_url):
@@ -406,6 +415,7 @@ def _open_target_session(
                 network_client,
                 admin_email=admin_email,
                 admin_password=admin_password,
+                facts=facts,
             )
             return network_client, session
         except httpx.ConnectError:
@@ -897,24 +907,6 @@ def run_engine(
     active_client = client
 
     try:
-        if active_client is None:
-            owned_client, session = _open_target_session(
-                normalized_url,
-                admin_email=admin_email,
-                admin_password=admin_password,
-            )
-            active_client = owned_client
-        else:
-            session = provision(
-                active_client,
-                admin_email=admin_email,
-                admin_password=admin_password,
-            )
-
-        output_dir = os.path.dirname(output_file)
-        seed_path = os.path.join(output_dir, "seed.json") if output_dir else "seed.json"
-        write_seed_json(session, seed_path)
-
         cells, loaded_facts = _load_cells_for_run(
             output_file=output_file,
             facts=facts,
@@ -924,6 +916,26 @@ def run_engine(
             use_inference=use_inference,
             repo_path=repo_path,
         )
+
+        if active_client is None:
+            owned_client, session = _open_target_session(
+                normalized_url,
+                admin_email=admin_email,
+                admin_password=admin_password,
+                facts=loaded_facts,
+            )
+            active_client = owned_client
+        else:
+            session = provision(
+                active_client,
+                admin_email=admin_email,
+                admin_password=admin_password,
+                facts=loaded_facts,
+            )
+
+        output_dir = os.path.dirname(output_file)
+        seed_path = os.path.join(output_dir, "seed.json") if output_dir else "seed.json"
+        write_seed_json(session, seed_path)
 
         # Seed any non-User object in cells that has a POST create route in facts.json.
         for obj_name in dict.fromkeys(c.get("object") for c in cells if c.get("object")):
