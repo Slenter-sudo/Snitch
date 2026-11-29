@@ -95,6 +95,7 @@ The proof (poc) has three parts:
 - curl: a command that repeats the request. Use <token> as a placeholder and never put a real token here.
 - response: what the server answered, with the planted secret visible
 - fix: a one-line suggestion for fixing the problem. It stays empty until the fix agent exists.
+- repro (only on red cells that a brand-new user can repeat): {"bash": "...", "powershell": "..."}. Short scripts a judge can paste into a terminal: they sign up a new user through the app, log in, send the same request, and say what to look for (the leaked MARKER, or the new role). They never contain a Snitch token.
 
 
 4. coverage.json

@@ -26,6 +26,7 @@ from engine.orchestrator import DEFAULT_CELL_TIMEOUT, run_blocking_cells, unknow
 from extractor.parser import extract_from_repo
 from inference.agent import derive_action_name, infer_intended_matrix, validate_intended_matrix
 from oracle.verdict import verdict
+from reporter.poc import build_repro
 from provisioner.core import (
     PlantedObject,
     ProvisionError,
@@ -452,7 +453,8 @@ def _build_curl_cmd(
     """Format a reproducible curl command with placeholder auth tokens."""
     auth_flag = f" -H 'Authorization: Bearer <{role}_token>'" if has_auth else ""
     body_flag = (
-        f" -d '{json.dumps(json_body, separators=(',', ':'))}'"
+        # Without the Content-Type header curl sends form data and the app answers 422.
+        f" -H 'Content-Type: application/json' -d '{json.dumps(json_body, separators=(',', ':'))}'"
         if json_body is not None
         else ""
     )
@@ -997,7 +999,11 @@ def run_engine(
         }
 
         def run_one_cell(cell: dict[str, Any]) -> dict[str, Any]:
-            return with_unknown_reason(cell, test_one_cell(cell))
+            result = with_unknown_reason(cell, test_one_cell(cell))
+            repro = build_repro(result, normalized_url)
+            if repro is not None:
+                result["poc"]["repro"] = repro  # commands a judge can run to see the leak
+            return result
 
         def test_one_cell(cell: dict[str, Any]) -> dict[str, Any]:
             cell_session = session

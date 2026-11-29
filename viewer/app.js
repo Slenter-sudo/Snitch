@@ -274,14 +274,91 @@ function renderDetails(c) {
       : el("p", { class: "empty", text: "empty" }),
   ];
 
-  box.replaceChildren(
-    el("h2", { text: `${c.object} · ${c.action} as ${c.role}` }),
-    dl,
-    ...section("Reproduce (curl)", poc.curl),
-    ...section("Server response", poc.response, true),
-    ...section("Suggested fix", poc.fix)
-  );
+  const parts = [el("h2", { text: `${c.object} · ${c.action} as ${c.role}` }), dl];
+  if (c.status === "BREACH") parts.push(...runItYourself(poc.repro));
+  parts.push(...section("Server response", poc.response, true));
+  if (poc.curl) {
+    parts.push(
+      el("h3", { text: "Request Snitch sent (curl)" }),
+      codeBlock(poc.curl),
+      el("p", { class: "hint", text: "<…_token> is a placeholder: real tokens are never saved. To run it with a real token, use “Run it yourself” above." })
+    );
+  }
+  parts.push(...section("Suggested fix", poc.fix));
+  box.replaceChildren(...parts);
   box.hidden = false;
+}
+
+// --- "Run it yourself": commands a judge can paste to see the leak ---------------------------
+const OS_KEY = "snitch.repro-os";
+
+function preferredOs() {
+  try {
+    const saved = localStorage.getItem(OS_KEY);
+    if (saved === "bash" || saved === "powershell") return saved;
+  } catch { /* storage blocked: fall through */ }
+  return /Win/i.test(navigator.userAgent) ? "powershell" : "bash";
+}
+
+function runItYourself(repro) {
+  const title = el("h3", { text: "Run it yourself" });
+  if (!repro || typeof repro !== "object" || !repro.bash) {
+    return [title, el("p", { class: "hint", text: "No ready-made commands for this cell: a brand-new user cannot repeat it (for example, it needs the admin login)." })];
+  }
+  const os = { bash: "macOS / Linux (Terminal)", powershell: "Windows (PowerShell)" };
+  const holder = el("div");
+  const tabs = el("div", { class: "os-tabs", role: "tablist", "aria-label": "Your computer" });
+
+  const show = (key) => {
+    for (const btn of tabs.children) btn.setAttribute("aria-selected", String(btn.dataset.os === key));
+    holder.replaceChildren(codeBlock(String(repro[key] || "")));
+    try { localStorage.setItem(OS_KEY, key); } catch { /* not important */ }
+  };
+  for (const key of Object.keys(os)) {
+    if (!repro[key]) continue;
+    const btn = el("button", { type: "button", role: "tab", class: "os-tab", text: os[key] });
+    btn.dataset.os = key;
+    btn.addEventListener("click", () => show(key));
+    tabs.append(btn);
+  }
+  show(repro[preferredOs()] ? preferredOs() : "bash");
+
+  return [
+    title,
+    el("p", { class: "hint", text: "Keep the scanned app running, open a new terminal, paste these lines and press Enter. They create a brand-new user and send the same request, so you see the leak yourself." }),
+    tabs,
+    holder,
+  ];
+}
+
+/** A code box with a Copy button. The text goes on the page as text only. */
+function codeBlock(text) {
+  const button = el("button", { type: "button", class: "copy", text: "Copy" });
+  button.addEventListener("click", async () => {
+    const ok = await copyText(text);
+    button.textContent = ok ? "Copied" : "Select and copy";
+    setTimeout(() => { button.textContent = "Copy"; }, 1600);
+  });
+  return el("div", { class: "code" }, el("pre", { text }), button);
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    // Older browsers, or a page opened from disk: copy through a hidden text box.
+    const area = el("textarea", { "aria-hidden": "true" });
+    area.value = text;
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.append(area);
+    area.select();
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch { ok = false; }
+    area.remove();
+    return ok;
+  }
 }
 
 // --- loading ---------------------------------------------------------------------------------
