@@ -1,6 +1,9 @@
 """Tests for Card 10: Fix agent (strong LLM, red cells only)."""
 
 import json
+import subprocess
+import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -61,10 +64,15 @@ class _FailingLLMClient:
 def _clear_llm_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for key in (
         "OPENAI_API_KEY",
+        "OPENAI_MODEL",
+        "OPENAI_BASE_URL",
         "SNITCH_LLM_API_KEY",
+        "SNITCH_LLM_MODEL",
+        "SNITCH_LLM_BASE_URL",
         "SNITCH_FIX_API_KEY",
         "SNITCH_FIX_MODEL",
         "OPENAI_FIX_MODEL",
+        "SNITCH_FIX_BASE_URL",
     ):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(fixer_mod, "_read_dotenv", lambda *a, **k: {})
@@ -110,6 +118,18 @@ def _demo_bfla_breach() -> dict:
     }
 
 
+def test_import_reporter_alone_has_no_circular_import() -> None:
+    proc = subprocess.run(
+        [sys.executable, "-c", "import reporter; print(reporter.populate_fixes.__name__)"],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "populate_fixes"
+
+
 def test_extract_route_code_loads_handler_for_demo_routes(tmp_path: Path) -> None:
     facts = extract_from_repo(str(ROOT), output_file=str(tmp_path / "facts.json"))
 
@@ -123,7 +143,7 @@ def test_extract_route_code_loads_handler_for_demo_routes(tmp_path: Path) -> Non
     assert "def update_role(" in bfla_code
 
 
-def test_fix_only_runs_for_red_cells_and_uses_strong_model_with_route_and_proof(
+def test_fix_only_runs_for_red_cells_and_uses_configured_model_with_route_and_proof(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     _clear_llm_env(monkeypatch)
@@ -131,7 +151,7 @@ def test_fix_only_runs_for_red_cells_and_uses_strong_model_with_route_and_proof(
     fake_client = _FakeLLMClient(
         json.dumps(
             {
-                "fix": "Add Depends(verify_owner) or check invoice.owner_id != user.id and user.role != 'admin' -> HTTP 403\n"
+                "fix": "e.g. check invoice.owner_id != user.id and user.role != 'admin' -> HTTP 403\n"
             }
         )
     )
@@ -175,8 +195,26 @@ def test_fix_only_runs_for_red_cells_and_uses_strong_model_with_route_and_proof(
     assert unknown_cell["poc"]["fix"] == ""
     assert red_bola["poc"]["fix"] != ""
     assert "\n" not in red_bola["poc"]["fix"]
-    assert "Depends(verify_owner)" in red_bola["poc"]["fix"]
+    assert "invoice.owner_id != user.id" in red_bola["poc"]["fix"]
     assert f"Fix agent: LLM ({DEFAULT_FIX_MODEL})" in capsys.readouterr().out
+
+
+def test_fix_uses_snitch_llm_model_from_env_when_snitch_fix_model_unset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _clear_llm_env(monkeypatch)
+    monkeypatch.setenv("SNITCH_LLM_MODEL", "openai/gpt-oss-120b")
+    facts = extract_from_repo(str(ROOT), output_file=str(tmp_path / "facts.json"))
+    fake_client = _FakeLLMClient(
+        '```json\n{"fix": "Check if invoice.owner_id != user.id and return HTTP 403"}\n```'
+    )
+
+    results = [_demo_bola_breach()]
+    populate_fixes(results, facts=facts, repo_path=ROOT, client=fake_client)
+
+    assert fake_client.completions.calls[0]["model"] == "openai/gpt-oss-120b"
+    assert results[0]["poc"]["fix"] == "Check if invoice.owner_id != user.id and return HTTP 403"
+    assert "Fix agent: LLM (openai/gpt-oss-120b)" in capsys.readouterr().out
 
 
 def test_heuristic_fix_is_accurate_and_single_line_for_demo_bola_and_bfla(
@@ -187,7 +225,8 @@ def test_heuristic_fix_is_accurate_and_single_line_for_demo_bola_and_bfla(
 
     bola_fix = suggest_fix_heuristic(_demo_bola_breach(), facts=facts, repo_path=ROOT)
     assert "\n" not in bola_fix
-    assert "verify_owner" in bola_fix
+    assert "verify_owner" not in bola_fix
+    assert "e.g." in bola_fix
     assert "invoice.owner_id != user.id" in bola_fix
     assert "403" in bola_fix
 
@@ -201,19 +240,25 @@ def test_heuristic_fix_is_accurate_and_single_line_for_demo_bola_and_bfla(
     assert safe_fix == ""
 
 
-def test_fix_agent_falls_back_or_raises_on_llm_failure(
+def test_fix_agent_falls_back_honestly_and_stops_retrying_after_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     _clear_llm_env(monkeypatch)
     facts = extract_from_repo(str(ROOT), output_file=str(tmp_path / "facts.json"))
 
     failing = _FailingLLMClient()
-    fallback_fix = suggest_fix(
-        _demo_bola_breach(), facts=facts, repo_path=ROOT, client=failing, require_llm=False
-    )
+    results = [_demo_bola_breach(), _demo_bfla_breach()]
+    populate_fixes(results, facts=facts, repo_path=ROOT, client=failing, require_llm=False)
+
+    # Failed on the first red route after 2 attempts, then skipped LLM on the second route.
     assert failing.completions.calls == 2
-    assert "invoice.owner_id != user.id" in fallback_fix
-    assert "falling back to heuristic fix" in capsys.readouterr().err
+    assert "invoice.owner_id != user.id" in results[0]["poc"]["fix"]
+    assert "require_admin" in results[1]["poc"]["fix"]
+
+    captured = capsys.readouterr()
+    assert "falling back to heuristic fix" in captured.err
+    assert "Fix agent: heuristic fallback" in captured.out
+    assert "Fix agent: LLM (" not in captured.out
 
     with pytest.raises(FixError):
         suggest_fix(
@@ -223,6 +268,42 @@ def test_fix_agent_falls_back_or_raises_on_llm_failure(
             client=_FailingLLMClient(),
             require_llm=True,
         )
+
+
+def test_slow_fix_llm_never_causes_cell_timeout_or_false_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clear_llm_env(monkeypatch)
+    monkeypatch.delenv("FIXED", raising=False)
+    facts = extract_from_repo(str(ROOT), output_file=str(tmp_path / "facts.json"))
+    matrix = infer_intended_matrix_heuristic(facts)
+    results_file = tmp_path / "results.json"
+
+    def slow_populate(results, **kwargs):
+        time.sleep(0.3)
+        for item in results:
+            if item.get("breach"):
+                item["poc"]["fix"] = 'e.g. check invoice.owner_id != user.id -> 403'
+        return results
+
+    monkeypatch.setattr("engine.core.populate_fixes", slow_populate)
+
+    reset_state()
+    with TestClient(app) as client:
+        results = run_engine(
+            output_file=str(results_file),
+            client=client,
+            facts=facts,
+            intended_matrix=matrix,
+            admin_email=ADMIN_EMAIL,
+            admin_password=ADMIN_PASSWORD,
+            cell_timeout=0.1,
+        )
+
+    red_cells = [r for r in results if r["breach"]]
+    assert len(red_cells) == 3
+    assert all(r["status"] == "BREACH" for r in red_cells)
+    assert all(r["poc"]["fix"] for r in red_cells)
 
 
 def test_run_engine_populates_poc_fix_for_red_cells_only(
@@ -254,7 +335,7 @@ def test_run_engine_populates_poc_fix_for_red_cells_only(
 
     bola_red = next(r for r in red_cells if r["route"] == "/invoices/{id}")
     assert "invoice.owner_id != user.id" in bola_red["poc"]["fix"]
-    assert "verify_owner" in bola_red["poc"]["fix"]
+    assert "verify_owner" not in bola_red["poc"]["fix"]
 
     bfla_red = next(r for r in red_cells if r["route"] == "/users/{user_id}/role")
     assert "require_admin" in bfla_red["poc"]["fix"]

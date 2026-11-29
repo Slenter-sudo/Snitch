@@ -13,14 +13,42 @@ from typing import Any
 
 from openai import OpenAI
 
-from inference.agent import _lookup_setting, _read_dotenv
-
 DEFAULT_FIX_MODEL = "gpt-4o"
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_ENV_PATH = os.path.join(_REPO_ROOT, ".env")
 
 
 class FixError(RuntimeError):
     """Raised when fix generation fails under strict LLM mode."""
+
+
+def _read_dotenv(env_path: str = _ENV_PATH) -> dict[str, str]:
+    """Read simple KEY=VALUE pairs from .env if present."""
+    if not os.path.isfile(env_path):
+        return {}
+    values: dict[str, str] = {}
+    with open(env_path, "r", encoding="utf-8") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key:
+                values[key] = val
+    return values
+
+
+def _lookup_setting(*names: str, dotenv: dict[str, str]) -> str | None:
+    for name in names:
+        env_val = os.environ.get(name)
+        if env_val and env_val.strip():
+            return env_val.strip()
+        file_val = dotenv.get(name)
+        if file_val:
+            return file_val
+    return None
 
 
 def _is_red_cell(result: dict[str, Any]) -> bool:
@@ -289,7 +317,7 @@ def suggest_fix_heuristic(
             "get_current_user",
         )
         return _normalize_one_line_fix(
-            f"Add Depends({auth_guard}) to reject unauthenticated requests with HTTP 401."
+            f"Require authentication, e.g. add Depends({auth_guard}) to reject unauthenticated requests with HTTP 401."
         )
 
     is_role_or_admin_bfla = (
@@ -302,21 +330,30 @@ def suggest_fix_heuristic(
     if is_role_or_admin_bfla:
         admin_guard = next((g for g in guards if "admin" in g.lower()), "require_admin")
         return _normalize_one_line_fix(
-            f'Add Depends({admin_guard}) (or check: if {user_var}.role != "admin": '
-            f'raise HTTPException(status_code=403, detail="Admins only")) on this endpoint.'
+            f'Require admin role, e.g. if {user_var}.role != "admin": '
+            f'raise HTTPException(status_code=403, detail="Admins only") (or Depends({admin_guard})).'
         )
 
     if ownership_field:
         return _normalize_one_line_fix(
-            f'Add Depends(verify_owner) or check if {user_var}.role != "admin" and '
+            f'Add an owner check, e.g. if {user_var}.role != "admin" and '
             f'{obj_var}.{ownership_field} != {user_var}.id: '
             f'raise HTTPException(status_code=403, detail="Not allowed").'
         )
 
     return _normalize_one_line_fix(
-        f"Add Depends(verify_owner) to verify parent ownership ({ownership_parent}) "
-        f'matches {user_var}.id (unless {user_var}.role == "admin") or raise HTTPException(status_code=403).'
+        f"Add an owner check on the parent resource ({ownership_parent}), "
+        f'e.g. verify it belongs to {user_var}.id (unless {user_var}.role == "admin") or raise HTTPException(status_code=403).'
     )
+
+
+def _strip_json_fences(content: str) -> str:
+    """Strip optional ```json ... ``` markdown fences around JSON output."""
+    text = content.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    return text.strip()
 
 
 def _request_llm_fix(
@@ -327,7 +364,7 @@ def _request_llm_fix(
     route_code: str,
     facts: dict[str, Any] | None,
 ) -> str:
-    """Send route code and proof of breach to a strong LLM and return a one-line fix."""
+    """Send route code and proof of breach to an LLM and return a one-line fix."""
     ownership_field, ownership_parent, guards = _lookup_ownership_metadata(result, facts)
     poc = result.get("poc") if isinstance(result.get("poc"), dict) else {}
     system_prompt = (
@@ -335,7 +372,7 @@ def _request_llm_fix(
         "You are given the endpoint source code, route authorization metadata, and the verified exploit proof. "
         "Return STRICT JSON ONLY as {\"fix\": \"<one-line fix>\"}. "
         "The fix must be ONE concise single line with no newlines or markdown fences, tailored to the route code "
-        "(for example: Depends(verify_owner), Depends(require_admin), or an explicit one-line ownership/role check matching the handler's variable names)."
+        "(for example: an inline ownership or role check matching the handler's variable names, or a real existing guard dependency)."
     )
     user_payload = {
         "finding": {
@@ -382,7 +419,7 @@ def _request_llm_fix(
         raise FixError("Fix LLM returned empty message content.")
 
     try:
-        parsed = json.loads(content)
+        parsed = json.loads(_strip_json_fences(content))
     except json.JSONDecodeError as exc:
         raise FixError(f"Fix LLM did not return valid strict JSON: {exc}") from exc
 
@@ -406,8 +443,8 @@ def _call_llm_for_fix(
     repo_path: str | os.PathLike[str] | None,
     require_llm: bool,
     max_attempts: int = 2,
-) -> tuple[str, str]:
-    """Call the strong LLM with retries and heuristic fallback on failure."""
+) -> tuple[str, bool]:
+    """Call the LLM with retries and heuristic fallback on failure; return (fix, used_llm)."""
     last_error: FixError | None = None
     for _ in range(max_attempts):
         try:
@@ -418,7 +455,7 @@ def _call_llm_for_fix(
                 route_code=route_code,
                 facts=facts,
             )
-            return fix, f"Fix agent: LLM ({model})"
+            return fix, True
         except FixError as exc:
             last_error = exc
 
@@ -430,7 +467,7 @@ def _call_llm_for_fix(
     fallback = suggest_fix_heuristic(
         result, facts=facts, repo_path=repo_path, route_code=route_code
     )
-    return fallback, "Fix agent: heuristic fallback"
+    return fallback, False
 
 
 def _resolve_llm_config(
@@ -440,11 +477,17 @@ def _resolve_llm_config(
     model: str | None = None,
     base_url: str | None = None,
 ) -> tuple[Any, str, bool]:
-    """Resolve strong LLM client/config from args, environment, or .env."""
+    """Resolve LLM client/config from args, environment, or .env."""
     dotenv = _read_dotenv()
     resolved_model = (
         model
-        or _lookup_setting("SNITCH_FIX_MODEL", "OPENAI_FIX_MODEL", dotenv=dotenv)
+        or _lookup_setting(
+            "SNITCH_FIX_MODEL",
+            "OPENAI_FIX_MODEL",
+            "SNITCH_LLM_MODEL",
+            "OPENAI_MODEL",
+            dotenv=dotenv,
+        )
         or DEFAULT_FIX_MODEL
     )
     if client is not None:
@@ -529,7 +572,18 @@ class FixSession:
         )
         self._lock = threading.Lock()
         self._cache: dict[tuple[str, str, str], str] = {}
-        self.source_label: str | None = None
+        self._used_llm = False
+        self._used_fallback = False
+
+    @property
+    def source_label(self) -> str | None:
+        if self._used_llm and self._used_fallback:
+            return f"Fix agent: LLM ({self.model}) with heuristic fallback"
+        if self._used_llm:
+            return f"Fix agent: LLM ({self.model})"
+        if self._used_fallback:
+            return "Fix agent: heuristic fallback"
+        return None
 
     def fix_for(self, result: dict[str, Any]) -> str:
         """Return a one-line fix if `result` is a BREACH cell, else empty string."""
@@ -547,7 +601,7 @@ class FixSession:
 
             route_code = extract_route_code(result, facts=self.facts, repo_path=self.repo_path)
             if self._has_llm:
-                fix, source_label = _call_llm_for_fix(
+                fix, used_llm = _call_llm_for_fix(
                     client=self._client,
                     model=self.model,
                     result=result,
@@ -556,6 +610,12 @@ class FixSession:
                     repo_path=self.repo_path,
                     require_llm=self.require_llm,
                 )
+                if used_llm:
+                    self._used_llm = True
+                else:
+                    self._used_fallback = True
+                    # Avoid repeated failing requests / rate-limit retries on later routes.
+                    self._has_llm = False
             elif self.require_llm:
                 raise FixError(
                     "No LLM API key configured for fix agent "
@@ -565,16 +625,16 @@ class FixSession:
                 fix = suggest_fix_heuristic(
                     result, facts=self.facts, repo_path=self.repo_path, route_code=route_code
                 )
-                source_label = "Fix agent: heuristic fallback"
+                self._used_fallback = True
 
-            self.source_label = source_label
             self._cache[cache_key] = fix
             return fix
 
     def announce(self) -> None:
-        """Print the fix source label once if at least one red cell was processed."""
-        if self.source_label:
-            print(self.source_label)
+        """Print the actual fix source label once if at least one red cell was processed."""
+        label = self.source_label
+        if label:
+            print(label)
 
 
 def populate_fixes(
