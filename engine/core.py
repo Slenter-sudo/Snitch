@@ -26,6 +26,7 @@ from engine.orchestrator import DEFAULT_CELL_TIMEOUT, run_blocking_cells, unknow
 from extractor.parser import extract_from_repo
 from inference.agent import derive_action_name, infer_intended_matrix, validate_intended_matrix
 from oracle.verdict import verdict
+from reporter.fixer import populate_fixes
 from reporter.poc import build_repro
 from provisioner.core import (
     PlantedObject,
@@ -1067,6 +1068,9 @@ def run_engine(
     finally:
         if owned_client is not None:
             owned_client.close()
+
+    # Generate suggested fixes AFTER cell testing so slow/rate-limited LLMs never affect verdicts or timeouts.
+    populate_fixes(results, facts=loaded_facts, repo_path=repo_path or REPO_ROOT)
 
     output_dir = os.path.dirname(output_file)
     if output_dir:

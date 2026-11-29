@@ -735,7 +735,11 @@ def infer_intended_matrix(
             require_llm=require_llm,
         )
     elif resolved_api_key:
-        sdk_kwargs: dict[str, Any] = {"api_key": resolved_api_key}
+        sdk_kwargs: dict[str, Any] = {
+            "api_key": resolved_api_key,
+            "timeout": 20,
+            "max_retries": 0,
+        }
         if resolved_base_url:
             sdk_kwargs["base_url"] = resolved_base_url
         llm_client = OpenAI(**sdk_kwargs)
