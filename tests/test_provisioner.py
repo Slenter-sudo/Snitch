@@ -523,3 +523,32 @@ def test_tokens_can_be_loaded_from_snitch_tokens_env_and_tokens_file(tmp_path, m
         ["run", "--repo", ".", "--url", ":8000", "--tokens-file", str(kv_file), "--no-live"]
     )
     assert parsed.tokens_file == str(kv_file)
+
+
+def test_planting_fixes_number_fields_from_the_422_answer():
+    """`salary` is not a name Snitch knows is a number; the app's 422 answer tells it."""
+    from fastapi import Depends, FastAPI, Header
+    from fastapi.testclient import TestClient
+    from pydantic import BaseModel
+
+    from provisioner.core import Account, plant_object
+
+    app = FastAPI()
+
+    class EmployeeIn(BaseModel):
+        name: str
+        salary: int
+
+    def me(authorization: str = Header()) -> str:
+        return authorization
+
+    @app.post("/employees")
+    def hire(body: EmployeeIn, _: str = Depends(me)) -> dict:
+        return {"id": 1, "name": body.name, "salary": body.salary}
+
+    facts = {"models": [{"name": "Employee", "fields": ["id", "name", "salary"]}],
+             "routes": [{"route": "/employees", "method": "POST", "object": "Employee"}]}
+    owner = Account(role="owner", email="a@x.test", password="", token="t")
+    with TestClient(app) as client:
+        planted = plant_object(client, owner, object_name="Employee", route="/employees", facts=facts)
+    assert planted.id == 1 and planted.secret.startswith("MARKER-")

@@ -32,6 +32,7 @@ from reporter.poc import build_repro
 from provisioner.core import (
     PlantedObject,
     ProvisionError,
+    fix_types_from_422,
     fresh_user,
     new_marker,
     provision,
@@ -805,6 +806,8 @@ def _plant_extra_object(
             json=payload,
             headers=owner_account.headers,
         )
+        if resp.status_code == 422 and (fixed := fix_types_from_422(payload, resp.text)):
+            resp = active_client.post(_resolve_path(create_route), json=fixed, headers=owner_account.headers)
     except httpx.HTTPError:
         return None
     if resp.status_code not in (200, 201) or secret not in resp.text:
@@ -865,6 +868,10 @@ def _execute_cell(
             client=active_client,
             json=payload,
         )
+        if resp["status"] == 422 and (fixed := fix_types_from_422(payload, str(resp["body"]), 1)):
+            payload = fixed  # the app named the fields that need numbers: send once more
+            resp = send(token=user_or_token, method=method, path=cell["route"],
+                        base_url=normalized_url, client=active_client, json=payload)
         object_changed: bool | None = (
             None if (is_write_method(method) and resp["status"] in (200, 201, 204)) else False
         )
@@ -895,6 +902,10 @@ def _execute_cell(
         client=active_client,
         json=write_payload,
     )
+    if resp["status"] == 422 and (fixed := fix_types_from_422(write_payload, str(resp["body"]), 1)):
+        write_payload = fixed  # the app named the fields that need numbers: send once more
+        resp = send(token=user_or_token, method=method, path=cell["route"], object_id=target_obj,
+                    base_url=normalized_url, client=active_client, json=write_payload)
     object_changed = False
     if is_write_method(method) and resp["status"] in (200, 201, 204):
         if method == "DELETE":

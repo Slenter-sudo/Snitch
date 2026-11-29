@@ -376,6 +376,42 @@ def _build_seed_payload(
     return {"note": secret}
 
 
+_TYPE_FIXES = {
+    "int_parsing": 100, "int_type": 100, "int_from_float": 100,
+    "float_parsing": 100.0, "float_type": 100.0, "decimal_parsing": 100.0, "decimal_type": 100.0,
+    "bool_parsing": True, "bool_type": True,
+}
+
+
+def fix_types_from_422(body: dict[str, Any] | None, reply: str, amount: float = 100.0) -> dict[str, Any] | None:
+    """Use FastAPI's 422 answer to put numbers / booleans in the fields that need them.
+
+    The planted secret goes into text fields, but we only know field names, not types.
+    FastAPI's error says e.g. {"loc": ["body", "salary"], "type": "int_parsing"}.
+    Returns the corrected body, or None if the answer gives nothing to fix.
+    """
+    if not body:
+        return None
+    try:
+        errors = json.loads(reply).get("detail")
+    except (ValueError, AttributeError):
+        return None
+    if not isinstance(errors, list):
+        return None
+    fixed = dict(body)
+    changed = False
+    for error in errors:
+        if not isinstance(error, dict):
+            continue
+        loc = error.get("loc") or []
+        value = _TYPE_FIXES.get(str(error.get("type")))
+        if len(loc) == 2 and loc[0] == "body" and loc[1] in fixed and value is not None:
+            fixed[loc[1]] = int(amount) if isinstance(value, int) and not isinstance(value, bool) else (
+                float(amount) if isinstance(value, float) else value)
+            changed = True
+    return fixed if changed else None
+
+
 # --- planted objects -------------------------------------------------------------
 def plant_object(
     client: httpx.Client,
@@ -400,6 +436,12 @@ def plant_object(
 
     label = f"creating the planted {object_name.lower()}"
     response = client.post(route, json=body, headers=owner.headers)
+    if response.status_code == 422 and payload is None:
+        # The app said which fields have the wrong type (FastAPI lists them): fix those, try once more.
+        fixed = fix_types_from_422(body, response.text, amount)
+        if fixed is not None:
+            body = fixed
+            response = client.post(route, json=body, headers=owner.headers)
     if response.status_code not in (200, 201):
         raise _fail(label, response)
     data = _json(response, label)
