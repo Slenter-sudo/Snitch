@@ -392,3 +392,31 @@ def test_openai_clients_are_configured_with_timeout_20_and_zero_max_retries(
     assert recorded_kwargs[0]["timeout"] == 20
     assert recorded_kwargs[0]["max_retries"] == 0
     assert recorded_kwargs[0]["base_url"] == "https://api.groq.com/openai/v1"
+
+
+class _RateLimitedOnce:
+    """Answers 429 "try again in 150ms" first, then a real fix (like Groq on the free plan)."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.chat = SimpleNamespace(completions=self)
+
+    def create(self, **kwargs):
+        self.calls += 1
+        if self.calls == 1:
+            raise RuntimeError("Error code: 429 - Rate limit reached ... Please try again in 150ms.")
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
+            content=json.dumps({"fix": "Check invoice.owner_id != user.id -> 403"})))])
+
+
+def test_fix_agent_waits_on_429_instead_of_falling_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import inference.agent as agent
+
+    _clear_llm_env(monkeypatch)
+    waits: list[float] = []
+    monkeypatch.setattr(agent, "_sleep", waits.append)
+    facts = extract_from_repo(str(ROOT), output_file=str(tmp_path / "facts.json"))
+    llm = _RateLimitedOnce()
+    fix = suggest_fix(_demo_bola_breach(), facts=facts, repo_path=ROOT, client=llm, require_llm=True)
+    assert fix == "Check invoice.owner_id != user.id -> 403"  # the LLM's fix, not the fallback
+    assert llm.calls == 2 and waits == [pytest.approx(0.65)]  # 150 ms + a little margin

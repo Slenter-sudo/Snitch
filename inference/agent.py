@@ -597,7 +597,7 @@ _sleep = time.sleep  # tests replace it, so they never really wait
 _TRY_AGAIN = re.compile(r"try again in\s+(?:(\d+)m)?\s*([\d.]+)\s*(ms|s)?", re.IGNORECASE)
 
 
-def _rate_limit_wait(exc: Exception) -> float | None:
+def rate_limit_wait(exc: Exception) -> float | None:
     """Seconds to wait if exc is a 429 rate-limit error (as the provider asks), else None.
 
     Groq writes e.g. "Please try again in 3.6s" or "in 1m2.5s"; otherwise wait 10 s.
@@ -635,10 +635,10 @@ def _request_llm_raw_cells(
             )
             break
         except Exception as exc:
-            wait = _rate_limit_wait(exc)
+            wait = rate_limit_wait(exc)
             if wait is None or waits_left == 0:
                 raise InferenceError(f"LLM request failed: {exc}") from exc
-            print(f"LLM rate limit: waiting {wait:.0f}s, as the provider asks.")
+            print(f"LLM rate limit: waiting {wait:.1f}s, as the provider asks.")
             _sleep(wait)
 
     choices = getattr(response, "choices", None) or []
