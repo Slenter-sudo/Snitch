@@ -4,6 +4,15 @@ import sys
 import time
 import webbrowser
 
+# Checked before anything else is imported: on Python 3.9 (the python3 that comes with
+# macOS) the imports below fail with a confusing TypeError.
+if sys.version_info < (3, 10):
+    sys.exit(
+        f"Snitch needs Python 3.10 or newer, but this is Python {sys.version.split()[0]}.\n"
+        "Install a newer Python (python.org or Homebrew), then recreate the environment:\n"
+        "  python3.12 -m venv .venv   (Windows: py -3.12 -m venv .venv)"
+    )
+
 import httpx
 
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -45,8 +54,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_parser.add_argument(
         "--live",
-        action="store_true",
-        help="Show the matrix filling up live in the browser while the scan runs",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Show the matrix filling up live in the browser while the scan runs. "
+            "On by default when run in a terminal; --no-live for scripts and CI."
+        ),
     )
     run_parser.add_argument(
         "--live-port",
@@ -62,8 +75,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_parser.add_argument(
         "--open",
-        action="store_true",
-        help="With --live: open the live page in the default browser",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Live mode: open the live page in the default browser (default: on; --no-open to skip)",
     )
     return parser
 
@@ -77,10 +91,17 @@ def main() -> None:
 
     args = parser.parse_args()
     if args.command == "run":
-        if args.live:
+        if wants_live(args):
             run_live(args)
         else:
             run_scan(args)
+
+
+def wants_live(args: argparse.Namespace) -> bool:
+    """--live / --no-live if given; otherwise live when a person runs it in a terminal."""
+    if args.live is not None:
+        return args.live
+    return sys.stdout.isatty() and sys.stdin.isatty()
 
 
 def run_scan(args: argparse.Namespace, feed: LiveFeed | None = None) -> bool:
@@ -142,7 +163,7 @@ def run_live(args: argparse.Namespace) -> None:
     if args.open:
         webbrowser.open(server.url)
     try:
-        print("Waiting for the live page to open... (Ctrl+C to stop)")
+        print("Waiting for the live page to open... (Ctrl+C to stop, --no-live to skip the page)")
         while not feed.wait_for_page(timeout=0.5):
             pass
         ok = run_scan(args, feed)

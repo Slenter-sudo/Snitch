@@ -8,12 +8,12 @@ This is an early version made for a competition. The list of what does not work 
 
 ## Setup
 
-You need Python 3.10 or newer.
+You need Python 3.10 or newer. The `python3` that comes with macOS is 3.9, which is too old; install a newer one from python.org or Homebrew (`brew install python@3.12`). If you use an old Python by mistake, `cli.py` tells you so.
 
 macOS / Linux:
 
 ```bash
-python3 -m venv .venv
+python3.12 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 ```
@@ -21,7 +21,7 @@ pip install -r requirements.txt
 Windows (PowerShell):
 
 ```powershell
-py -m venv .venv
+py -3.12 -m venv .venv
 .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 ```
@@ -32,7 +32,7 @@ Activate the environment in every new terminal window before running the command
 
 ## Run the demo
 
-You will need two terminal windows.
+You need two terminal windows.
 
 **1. Start the demo app** (terminal 1). It has two security holes on purpose, so only run it on your own computer.
 
@@ -40,37 +40,23 @@ You will need two terminal windows.
 uvicorn target_app.main:app --host 127.0.0.1 --port 8000
 ```
 
-**2. Try the provisioner** (terminal 2). This step is optional, because the scan in step 3 runs it too. It is useful to see that test users can be created.
+**2. Run Snitch** (terminal 2).
 
 ```bash
-python -m provisioner --url http://127.0.0.1:8000 --admin-email admin@demo.local --admin-password admin-demo-pass
+python cli.py run --repo . --url :8000
 ```
 
-It prints the two new users, their invoices and secrets, and saves them to `output/seed.json`. Tokens are shortened in the printout and are never saved to a file.
+The results page opens in your browser and fills up while the scan runs. Red means a leak, green means safe, grey means unknown. Click a red square to see the request and the server's answer with the secret highlighted. Press Ctrl+C to stop.
 
-**3. Run the scan** (terminal 2).
+You should see 3 red squares: the second user can read the first user's invoice, and both users can make themselves admin.
+
+The admin column is grey because Snitch does not know the admin password. To check it too:
 
 ```bash
-python cli.py run --repo . --url http://127.0.0.1:8000 --output output --admin-email admin@demo.local --admin-password admin-demo-pass
+python cli.py run --repo . --url :8000 --admin-email admin@demo.local --admin-password admin-demo-pass
 ```
 
-The last line should be:
-
-```
-Done: 5 cells checked, 1 breaches written to output/results.json
-```
-
-The admin email and password are only for the demo app. You can leave them out; the admin checks will then show as "unknown".
-
-**4. Open the results page** (terminal 2).
-
-```bash
-python -m http.server 8080 --bind 127.0.0.1
-```
-
-Go to http://127.0.0.1:8080/viewer/. Red means a leak, green means safe, grey means unknown. Click the red square to see the request and the server's answer with the secret highlighted. Press Ctrl+C to stop the server.
-
-**5. Fix the app and scan again.** Stop the demo app with Ctrl+C in terminal 1 and start the fixed version:
+**3. Fix the app and scan again.** Stop the demo app with Ctrl+C in terminal 1 and start the fixed version:
 
 macOS / Linux:
 
@@ -86,38 +72,41 @@ $env:FIXED="1"; uvicorn target_app.main:app --host 127.0.0.1 --port 8000
 
 On Windows this setting stays on in that window. To go back to the vulnerable version, run `Remove-Item Env:FIXED` before starting the app again.
 
-Run the scan from step 3 again. Now it should say `0 breaches`, and after a page reload the red square is green.
+Run step 2 again: now every square that was red turns green.
 
-**Live version (for the demo).** Add `--live` to the scan command from step 3:
+The scan itself takes under a second, so the page shows the results 0.15 s apart to make them easy to follow. Add `--pace 0` for the real speed, `--no-open` if you want to open the link yourself, or `--no-live` to only print the result.
+
+To look at a saved result later, serve the folder:
 
 ```bash
-python cli.py run --repo . --url http://127.0.0.1:8000 --output output --admin-email admin@demo.local --admin-password admin-demo-pass --live
+python -m http.server 8080 --bind 127.0.0.1
 ```
 
-It prints a link (http://127.0.0.1:8765/viewer/?live=1) and waits until you open it. Then every square starts as "testing…" and turns red, green or grey as soon as its result is ready. No separate `http.server` is needed. Results are shown 0.15 s apart so you can watch the grid fill up; `--pace 0` shows the real speed. Add `--open` to open the browser by itself, and `--live-port` if 8765 is taken. Press Ctrl+C to stop.
+Then go to http://127.0.0.1:8080/viewer/. For the saved example: http://127.0.0.1:8080/viewer/?src=../demo/results.frozen.json
 
 ## What is in the repo
 
 - `cli.py` runs the whole scan.
 - `target_app/` is the demo app with the planted holes ([more](target_app/README.md)).
 - `extractor/` reads the app's code (without running it) and lists its routes in `facts.json`.
+- `inference/` decides who should be allowed to do what (`intended_matrix.json`). With an OpenAI key in `.env` it asks a small LLM; without one it uses simple rules. The console says which one was used.
 - `provisioner/` creates the test users and plants the secrets.
-- `engine/` sends the requests. `send()` makes one request as a given user to a given object.
-- `oracle/` decides for each answer: leak, safe or unknown.
+- `engine/` sends the requests, up to 50 at the same time, and runs the live page.
+- `oracle/` decides for each answer: leak, safe or unknown. The LLM never decides this.
 - `viewer/` is the results page ([more](viewer/README.md)).
 - `contracts/` describes the JSON files that the parts pass to each other ([more](contracts/README.md)).
 - `demo/` has a saved scan result, so the results page can be shown without running a scan.
-- `tests/` has the tests. They do not need a running server.
-- `inference/` and `reporter/` are empty for now (see below).
+- `tests/` has the tests. They start what they need by themselves.
+- `reporter/` is empty for now (see below).
 - `conftest.py` lets the tests import the project, and `requirements.txt` lists the packages.
 
-The scan writes three files to `output/` (Git ignores this folder):
+The scan writes these files to `output/` (Git ignores this folder):
 
 - `facts.json`: routes found in the code
-- `seed.json`: which user owns which invoice and secret
+- `intended_matrix.json`: who should be allowed to do what
+- `seed.json`: which user owns which object and secret
 - `results.json`: the result for each check, with the request to repeat it
-
-To open the saved demo result instead: http://127.0.0.1:8080/viewer/?src=../demo/results.frozen.json
+- `coverage.json`: the coverage line and the routes that were not tested
 
 ## Tests
 
@@ -127,10 +116,10 @@ python -m pytest
 
 ## What does not work yet
 
-- The step that decides who should be allowed to do what (`inference/`) is not built. Because of that, the scan checks 5 fixed cases, and the rest of the table says "not tested".
 - There is no automatic fix suggestion yet (`reporter/`).
 - Only FastAPI apps are supported, and only routes added directly to `app`. Routes added through `APIRouter` with a prefix get the wrong path.
-- For changes like DELETE, Snitch only checks that the object is gone. Other kinds of changes are not checked yet.
+- Role changes (BFLA) are found for routes that end in `/role`. Other kinds of admin-only actions are only checked by reading them, not by trying them.
+- For changes like PUT, Snitch cannot yet check what changed, so those squares stay grey.
 
 ## Safety
 
