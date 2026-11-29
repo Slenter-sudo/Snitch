@@ -368,6 +368,7 @@ async function loadFiles(fileList) {
     }
   }
   if (results) {
+    state.live = null; // an opened file replaces the live scan on this page
     render(results, resultsName, coverage);
   } else if (state.results) {
     state.coverage = coverage; // only coverage.json was given: keep the current matrix
@@ -417,8 +418,8 @@ function liveUpdate(index, result) {
 }
 
 function handleLiveEvent(event) {
-  if (!event || typeof event !== "object") return;
   const live = state.live;
+  if (!live || !event || typeof event !== "object") return; // live mode was left (a file was opened)
   if (event.type === "status") {
     if (!live.done) {
       setLiveSource(`Live scan · ${String(event.text || "")}` +
@@ -450,15 +451,20 @@ function startLive() {
   setLiveSource("Live scan · connecting…");
   const url = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`;
   const connect = () => {
+    if (!state.live) return;
     const ws = new WebSocket(url);
-    ws.addEventListener("open", () => { state.live.retries = 0; showBanner(""); });
+    ws.addEventListener("open", () => {
+      if (!state.live) { ws.close(); return; }
+      state.live.retries = 0;
+      showBanner("");
+    });
     ws.addEventListener("message", (msg) => {
       let event;
       try { event = JSON.parse(msg.data); } catch { return; }
       handleLiveEvent(event);
     });
     ws.addEventListener("close", () => {
-      if (state.live.done) return;
+      if (!state.live || state.live.done) return;
       state.live.retries += 1;
       if (state.live.retries > 20) {
         showBanner("Lost the live scan. Is `python cli.py run --live` still running?", true);

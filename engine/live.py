@@ -149,7 +149,7 @@ class LiveServer:
             host="127.0.0.1",
             port=port,
             log_level="warning",
-            ws="websockets-sansio",
+            ws="websockets-sansio",  # needs uvicorn>=0.35 and websockets>=13 (requirements.txt)
             lifespan="off",
             timeout_graceful_shutdown=1,
         )
