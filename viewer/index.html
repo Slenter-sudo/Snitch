@@ -125,6 +125,7 @@
   @media (prefers-reduced-motion: no-preference) {
     .cell.PENDING { animation: waiting 1.4s ease-in-out infinite; }
     @keyframes waiting { 50% { opacity: .45; } }
+    #details .hint.waiting { animation: waiting 1.4s ease-in-out infinite; }
   }
   @media (prefers-reduced-motion: reduce) {
     .cell.flip { animation: none; }

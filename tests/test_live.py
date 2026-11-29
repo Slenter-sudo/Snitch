@@ -141,3 +141,32 @@ def test_busy_port_gives_a_clear_error(live):
     other = LiveServer(LiveFeed(), output_dir=".", port=server.port)
     with pytest.raises(RuntimeError, match="--live-port"):
         other.start(timeout=3)
+
+
+def test_fixes_reach_the_live_page_after_the_cells(tmp_path, monkeypatch):
+    """Fixes are written after all cells are tested, then sent for the red cells on the page."""
+    monkeypatch.delenv("FIXED", raising=False)
+    facts = extract_from_repo(ROOT, output_file=str(tmp_path / "facts.json"))
+    events = []
+    reset_state()
+    with TestClient(app) as client:
+        results = run_engine(
+            output_file=str(tmp_path / "results.json"),
+            client=client,
+            facts=facts,
+            intended_matrix=infer_intended_matrix_heuristic(facts),
+            admin_email=ADMIN_EMAIL,
+            admin_password=ADMIN_PASSWORD,
+            on_event=events.append,
+        )
+
+    types = [e["type"] for e in events]
+    fixes = [e for e in events if e["type"] == "fix"]
+    last_result = max(i for i, t in enumerate(types) if t == "result")
+    assert fixes and all(types.index("fix") > last_result for _ in fixes)  # after every cell
+    assert types[-1] == "done"
+    red = {i for i, r in enumerate(results) if r["breach"]}
+    assert {e["index"] for e in fixes} == red  # one fix per red cell, nothing else
+    for e in fixes:
+        assert e["fix"] == results[e["index"]]["poc"]["fix"]  # same text as in results.json
+    assert "Writing fix suggestions for the red cells" in [e.get("text") for e in events]

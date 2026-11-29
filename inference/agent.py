@@ -41,8 +41,8 @@ class InferenceError(RuntimeError):
 
 def _read_dotenv(env_path: str = _ENV_PATH) -> dict[str, str]:
     """Read simple KEY=VALUE pairs from .env if present."""
-    if not os.path.isfile(env_path):
-        return {}
+    if os.environ.get("SNITCH_IGNORE_DOTENV") or not os.path.isfile(env_path):
+        return {}  # SNITCH_IGNORE_DOTENV=1: the tests never use your real API key
     values: dict[str, str] = {}
     with open(env_path, "r", encoding="utf-8") as f:
         for raw_line in f:

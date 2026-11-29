@@ -106,12 +106,13 @@ function preWithSecret(text, secretPattern) {
 }
 
 // --- rendering --------------------------------------------------------------------------
-const state = { matrix: null, selected: null, results: null, coverage: null, cellNodes: new Map(), live: null };
+const state = { matrix: null, selected: null, results: null, coverage: null, cellNodes: new Map(), live: null, detailsCell: null };
 
 function render(results, sourceLabel, coverage = null) {
   const matrix = buildMatrix(results);
   state.matrix = matrix;
   state.selected = null;
+  state.detailsCell = null;
   state.results = results;
   state.coverage = coverage;
 
@@ -250,6 +251,7 @@ function select(btn, cell) {
 }
 
 function renderDetails(c) {
+  state.detailsCell = c;
   const box = document.getElementById("details");
   const secretPattern = /MARKER-[A-Za-z0-9]+/g;
   const poc = c.poc && typeof c.poc === "object" ? c.poc : {};
@@ -284,9 +286,27 @@ function renderDetails(c) {
       el("p", { class: "hint", text: "<…_token> is a placeholder: real tokens are never saved. To run it with a real token, use “Run it yourself” above." })
     );
   }
-  parts.push(...section("Suggested fix", poc.fix));
+  if (c.status === "BREACH") parts.push(...fixSection(poc.fix));
   box.replaceChildren(...parts);
   box.hidden = false;
+}
+
+function fixSection(fix) {
+  const title = el("h3", { text: "Suggested fix" });
+  if (fix) return [title, codeBlock(String(fix))];
+  const writing = state.live && !state.live.done;
+  return [title, el("p", { class: writing ? "hint waiting" : "empty", text: writing ? "Writing a fix suggestion…" : "No suggestion for this cell." })];
+}
+
+/** A fix arrived after the scan: put it into the red cell already on the page. */
+function liveFix(index, fix) {
+  if (!Array.isArray(state.results) || !Number.isInteger(index)) return;
+  const cell = state.results[index];
+  if (!cell || typeof cell !== "object" || typeof fix !== "string") return;
+  cell.poc = { ...(cell.poc && typeof cell.poc === "object" ? cell.poc : {}), fix };
+  if (state.detailsCell && cellId(state.detailsCell) === cellId(cell)) {
+    renderDetails(cell);
+  }
 }
 
 // --- "Run it yourself": commands a judge can paste to see the leak ---------------------------
@@ -511,10 +531,13 @@ function handleLiveEvent(event) {
     showBanner("");
   } else if (event.type === "result") {
     liveUpdate(event.index, event.result);
+  } else if (event.type === "fix") {
+    liveFix(event.index, event.fix);
   } else if (event.type === "done") {
     live.done = true;
     state.coverage = event.coverage && typeof event.coverage === "object" ? event.coverage : null;
     renderCoverage();
+    if (state.detailsCell) renderDetails(state.detailsCell); // "writing…" becomes the final state
     setLiveSource("Live scan · finished (saved to output/results.json)", true);
   } else if (event.type === "error") {
     live.done = true;
