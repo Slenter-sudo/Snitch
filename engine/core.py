@@ -1070,7 +1070,13 @@ def run_engine(
             owned_client.close()
 
     # Generate suggested fixes AFTER cell testing so slow/rate-limited LLMs never affect verdicts or timeouts.
+    if any(item["breach"] for item in results):
+        emit({"type": "status", "text": "Writing fix suggestions for the red cells"})
     populate_fixes(results, facts=loaded_facts, repo_path=repo_path or REPO_ROOT)
+    for index, item in enumerate(results):
+        if item["breach"] and item["poc"].get("fix"):
+            # The red cell is already on the live page: add its fix there too.
+            emit({"type": "fix", "index": index, "fix": item["poc"]["fix"]})
 
     output_dir = os.path.dirname(output_file)
     if output_dir:
