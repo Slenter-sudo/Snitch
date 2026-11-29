@@ -10,6 +10,10 @@
 // "N tested · M unmapped · K breaches" and the routes that are not in the grid.
 // It is loaded from the same folder as results.json, or picked / dropped with it.
 //
+// LIVE: with ?live=1 (what `python cli.py run --live` opens) the page connects to the
+// WebSocket at /ws and fills the grid while the scan runs: every cell starts as
+// "testing…" and flips to red, green or grey as soon as its result arrives.
+//
 // SECURITY: response bodies come from the app being scanned, so they are untrusted.
 // Every value from results.json is put on the page with textContent / createTextNode,
 // never innerHTML.
@@ -25,7 +29,11 @@ const SAMPLE_COVERAGE_SRC = "coverage.sample.json";
 // --- data -----------------------------------------------------------------------
 function normStatus(value) {
   const s = String(value || "").toUpperCase();
-  return STATUSES.includes(s) ? s : "UNKNOWN";
+  return STATUSES.includes(s) || s === "PENDING" ? s : "UNKNOWN";
+}
+
+function cellId(c) {
+  return `${rowKey(c)}\u0000${c.role}`;
 }
 
 function rowKey(c) {
@@ -49,9 +57,9 @@ function buildMatrix(results) {
     roles.add(c.role);
 
     // If one cell appears twice, keep the worst verdict (BREACH > UNKNOWN > SAFE).
-    const id = `${key}\u0000${c.role}`;
+    const id = cellId(c);
     const prev = cells.get(id);
-    const rank = { BREACH: 2, UNKNOWN: 1, SAFE: 0 };
+    const rank = { BREACH: 2, UNKNOWN: 1, SAFE: 0, PENDING: -1 };
     if (!prev || rank[c.status] > rank[prev.status]) cells.set(id, c);
   }
 
@@ -63,7 +71,7 @@ function buildMatrix(results) {
 }
 
 function countStatuses(cells) {
-  const counts = { BREACH: 0, SAFE: 0, UNKNOWN: 0 };
+  const counts = { BREACH: 0, SAFE: 0, UNKNOWN: 0, PENDING: 0 };
   for (const c of cells.values()) counts[c.status] += 1;
   return counts;
 }
@@ -98,7 +106,7 @@ function preWithSecret(text, secretPattern) {
 }
 
 // --- rendering --------------------------------------------------------------------------
-const state = { matrix: null, selected: null, results: null, coverage: null };
+const state = { matrix: null, selected: null, results: null, coverage: null, cellNodes: new Map(), live: null };
 
 function render(results, sourceLabel, coverage = null) {
   const matrix = buildMatrix(results);
@@ -118,6 +126,13 @@ function render(results, sourceLabel, coverage = null) {
 function renderCoverage() {
   const box = document.getElementById("coverage");
   const results = Array.isArray(state.results) ? state.results : [];
+  if (state.live && !state.live.done) {
+    const done = results.filter((r) => normStatus(r && r.status) !== "PENDING").length;
+    const breaches = results.filter((r) => normStatus(r && r.status) === "BREACH").length;
+    box.replaceChildren(el("p", { class: "line", text: `Scanning: ${done} of ${results.length} cells done · ${breaches} breaches so far` }));
+    box.hidden = false;
+    return;
+  }
   const cov = state.coverage && typeof state.coverage === "object" ? state.coverage : null;
   const statuses = results.map((r) => normStatus(r && r.status));
   const count = (s) => statuses.filter((x) => x === s).length;
@@ -154,13 +169,18 @@ function renderSummary(matrix) {
   const counts = countStatuses(matrix.cells);
   const total = matrix.cells.size;
   const box = document.getElementById("summary");
-  box.replaceChildren(
+  const pills = [
     el("span", { class: "pill" }, el("b", { text: String(total) }), " cells"),
     ...STATUSES.map((s) =>
       el("span", { class: "pill" }, el("span", { class: `dot ${s}`, "aria-hidden": "true" }),
         el("b", { text: String(counts[s]) }), ` ${s.toLowerCase()}`)
-    )
-  );
+    ),
+  ];
+  if (counts.PENDING) {
+    pills.push(el("span", { class: "pill" }, el("span", { class: "dot PENDING", "aria-hidden": "true" }),
+      el("b", { text: String(counts.PENDING) }), " waiting"));
+  }
+  box.replaceChildren(...pills);
 }
 
 function renderTable(matrix) {
@@ -171,6 +191,7 @@ function renderTable(matrix) {
 
   const body = table.tBodies[0];
   body.replaceChildren();
+  state.cellNodes = new Map();
   if (matrix.rows.length === 0) {
     body.append(el("tr", {}, el("td", { colspan: String(matrix.roles.length + 1), class: "empty", text: "results.json is empty." })));
     return;
@@ -184,7 +205,9 @@ function renderTable(matrix) {
 
     for (const role of matrix.roles) {
       const cell = matrix.cells.get(`${row.key}\u0000${role}`);
-      tr.append(el("td", {}, cell ? cellButton(cell, row, role) : missingCell(row, role)));
+      const td = el("td", {}, cellNode(cell, row, role));
+      if (cell) state.cellNodes.set(cellId(cell), { td, row });
+      tr.append(td);
     }
     body.append(tr);
   }
@@ -202,6 +225,17 @@ function cellButton(cell, row, role) {
     why ? el("span", { class: "why", text: why, title: why }) : null);
   btn.addEventListener("click", () => select(btn, cell));
   return btn;
+}
+
+function cellNode(cell, row, role) {
+  if (!cell) return missingCell(row, role);
+  if (cell.status === "PENDING") return pendingCell(row, role);
+  return cellButton(cell, row, role);
+}
+
+function pendingCell(row, role) {
+  return el("div", { class: "cell PENDING", "aria-label": `${row.object} ${row.action} as ${role}: being tested` },
+    el("span", { class: "verdict", text: "testing…" }));
 }
 
 function missingCell(row, role) {
@@ -334,6 +368,7 @@ async function loadFiles(fileList) {
     }
   }
   if (results) {
+    state.live = null; // an opened file replaces the live scan on this page
     render(results, resultsName, coverage);
   } else if (state.results) {
     state.coverage = coverage; // only coverage.json was given: keep the current matrix
@@ -359,5 +394,89 @@ function wireInputs() {
   });
 }
 
+// --- live scan (WebSocket) ------------------------------------------------------------------
+function setLiveSource(text, finished = false) {
+  const src = document.getElementById("source");
+  src.replaceChildren(el("span", { class: finished ? "live-dot done" : "live-dot", "aria-hidden": "true" }), text);
+}
+
+function liveUpdate(index, result) {
+  const live = state.live;
+  if (!live || !Array.isArray(state.results) || !result || typeof result !== "object") return;
+  if (!Number.isInteger(index) || index < 0 || index >= state.results.length) return;
+  const cell = { ...result, status: normStatus(result.status) };
+  state.results[index] = cell;
+  state.matrix.cells.set(cellId(cell), cell);
+  const node = state.cellNodes.get(cellId(cell));
+  if (node) {
+    const fresh = cellNode(cell, node.row, cell.role);
+    fresh.classList.add("flip");
+    node.td.replaceChildren(fresh);
+  }
+  renderSummary(state.matrix);
+  renderCoverage();
+}
+
+function handleLiveEvent(event) {
+  const live = state.live;
+  if (!live || !event || typeof event !== "object") return; // live mode was left (a file was opened)
+  if (event.type === "status") {
+    if (!live.done) {
+      setLiveSource(`Live scan · ${String(event.text || "")}` +
+        (live.pace ? ` · demo pace ${live.pace} s per cell` : ""));
+    }
+  } else if (event.type === "plan" && Array.isArray(event.cells)) {
+    live.done = false;
+    live.pace = Number(event.pace) || 0;
+    render(event.cells.map((c) => ({ ...c, status: "PENDING" })), "Live scan");
+    setLiveSource(`Live scan · testing ${event.cells.length} cells` +
+      (live.pace ? ` · demo pace ${live.pace} s per cell` : ""));
+    showBanner("");
+  } else if (event.type === "result") {
+    liveUpdate(event.index, event.result);
+  } else if (event.type === "done") {
+    live.done = true;
+    state.coverage = event.coverage && typeof event.coverage === "object" ? event.coverage : null;
+    renderCoverage();
+    setLiveSource("Live scan · finished (saved to output/results.json)", true);
+  } else if (event.type === "error") {
+    live.done = true;
+    setLiveSource("Live scan · stopped", true);
+    showBanner(`The scan stopped: ${String(event.message || "unknown error")}`, true);
+  }
+}
+
+function startLive() {
+  state.live = { done: false, pace: 0, retries: 0 };
+  setLiveSource("Live scan · connecting…");
+  const url = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`;
+  const connect = () => {
+    if (!state.live) return;
+    const ws = new WebSocket(url);
+    ws.addEventListener("open", () => {
+      if (!state.live) { ws.close(); return; }
+      state.live.retries = 0;
+      showBanner("");
+    });
+    ws.addEventListener("message", (msg) => {
+      let event;
+      try { event = JSON.parse(msg.data); } catch { return; }
+      handleLiveEvent(event);
+    });
+    ws.addEventListener("close", () => {
+      if (!state.live || state.live.done) return;
+      state.live.retries += 1;
+      if (state.live.retries > 20) {
+        showBanner("Lost the live scan. Is `python cli.py run --live` still running?", true);
+        return;
+      }
+      showBanner("Live connection lost, reconnecting…");
+      setTimeout(connect, Math.min(500 * state.live.retries, 3000));
+    });
+  };
+  connect();
+}
+
 wireInputs();
-loadInitial();
+if (new URLSearchParams(location.search).has("live")) startLive();
+else loadInitial();

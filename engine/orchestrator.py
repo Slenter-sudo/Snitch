@@ -32,6 +32,7 @@ DEFAULT_CELL_TIMEOUT = 30.0
 Cell = dict[str, Any]
 Result = dict[str, Any]
 Executor = Callable[[Cell], Awaitable[Result]]
+OnResult = Callable[[int, Result], None]  # (index in the input list, results.json entry)
 
 
 async def async_send(
@@ -106,8 +107,12 @@ async def run_cells(
     *,
     max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
     cell_timeout: float = DEFAULT_CELL_TIMEOUT,
+    on_result: OnResult | None = None,
 ) -> list[Result]:
-    """Run all cells (reads first, then writes) and return results in the input order."""
+    """Run all cells (reads first, then writes) and return results in the input order.
+
+    on_result(index, result) is called as soon as each cell is done (used by the live page).
+    """
     _check_limits(max_concurrency, cell_timeout)
     cells = list(cells)
     results: list[Result | None] = [None] * len(cells)
@@ -126,6 +131,11 @@ async def run_cells(
                 )
                 print(f"Warning: {_describe(cell)} is UNKNOWN ({reason})", file=sys.stderr)
                 results[idx] = unknown_result(cell, reason)
+            if on_result is not None:
+                try:
+                    on_result(idx, results[idx])
+                except Exception as exc:  # a broken live page must never break the scan
+                    print(f"Warning: live update failed: {exc}", file=sys.stderr)
 
     async def run_in_order(indexes: list[int]) -> None:
         for idx in indexes:
@@ -157,6 +167,7 @@ def run_blocking_cells(
     *,
     max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
     cell_timeout: float = DEFAULT_CELL_TIMEOUT,
+    on_result: OnResult | None = None,
 ) -> list[Result]:
     """Same scheduling as run_cells(), for a normal (blocking) per-cell function.
 
@@ -171,7 +182,11 @@ def run_blocking_cells(
 
     try:
         return run_cells_sync(
-            cells, execute, max_concurrency=max_concurrency, cell_timeout=cell_timeout
+            cells,
+            execute,
+            max_concurrency=max_concurrency,
+            cell_timeout=cell_timeout,
+            on_result=on_result,
         )
     finally:
         # A timed-out cell can still be waiting on the network in its thread. Wait for it
