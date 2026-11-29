@@ -195,3 +195,32 @@ def test_own_tokens_commands_show_the_leak_with_the_pasted_token(demo_app, tmp_p
         out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30).stdout
         marker = next(w for w in r["poc"]["response"].replace('"', " ").split() if w.startswith("MARKER-"))
         assert marker in out, out
+
+
+# --- "owner" cells: a normal user doing a staff-only action on their own object ----------
+
+
+def _owner_approve():
+    return red("POST", "/refunds/{refund_id}/approve", "owner", action="approve",
+               curl=_build_curl_cmd(BASE, "/refunds/4/approve", "POST", "owner", has_auth=True),
+               response='{"id":4,"reason":"MARKER-abc123","status":"approved"}')
+
+
+def test_owner_cell_script_makes_its_own_object_first():
+    setup = {"route": "/refunds", "body": {"reason": "judge-demo"}}
+    repro = build_repro(_owner_approve(), BASE, setup=setup)
+    bash, ps = repro["bash"], repro["powershell"]
+    assert 'curl -s -X POST "$BASE/refunds" -H "Authorization: Bearer $TOKEN"' in bash
+    assert '"$BASE/refunds/$ID/approve"' in bash and "/refunds/4/" not in bash
+    assert '"$Base/refunds/$($Obj.id)/approve"' in ps
+    for script in (bash, ps):
+        assert "MARKER-" not in script and "staff" in script  # no planted secret; says what to look for
+
+
+def test_owner_cell_gets_no_script_without_setup_or_with_own_tokens():
+    setup = {"route": "/refunds", "body": {"reason": "judge-demo"}}
+    assert build_repro(_owner_approve(), BASE) is None  # Snitch does not know how to make one
+    assert build_repro(_owner_approve(), BASE, own_tokens=True, setup=setup) is None  # no data in a real account
+    two_ids = red("POST", "/shops/{shop_id}/refunds/{refund_id}/approve", "owner",
+                  curl=_build_curl_cmd(BASE, "/shops/1/refunds/4/approve", "POST", "owner", has_auth=True))
+    assert build_repro(two_ids, BASE, setup=setup) is None

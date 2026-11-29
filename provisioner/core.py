@@ -80,6 +80,8 @@ class PlantedObject:
     id: int
     owner_role: str
     secret: str
+    create_route: str | None = None  # how it was made, so a repro script can make its own
+    create_body: dict[str, Any] | None = None
 
 
 @dataclass
@@ -406,11 +408,13 @@ def _allowed_choice(error: dict[str, Any]) -> Any:
     return json.loads(numbers[0]) if numbers else None
 
 
-def _value_for(error: dict[str, Any], amount: float) -> Any:
+def _value_for(error: dict[str, Any], amount: float, text: str = _TEXT) -> Any:
     kind = str(error.get("type"))
     if kind in _CHOICE_TYPES:
         return _allowed_choice(error)
     value = _TYPE_FIXES.get(kind)
+    if value == _TEXT:
+        return text
     if value is int:
         return int(amount)
     if value is float:
@@ -420,13 +424,17 @@ def _value_for(error: dict[str, Any], amount: float) -> Any:
     return value
 
 
-def fix_types_from_422(body: dict[str, Any] | None, reply: str, amount: float = 100.0) -> dict[str, Any] | None:
+def fix_types_from_422(
+    body: dict[str, Any] | None, reply: str, amount: float = 100.0, text: str = _TEXT
+) -> dict[str, Any] | None:
     """Use FastAPI's 422 answer to put the right kind of value in the fields that need it.
 
     We only know field names, not types, so the planted secret first goes into every
     field. FastAPI then says what is wrong, e.g. {"loc": ["body", "salary"], "type": "int_parsing"}
     or {"loc": ["body", "kind"], "type": "enum", "ctx": {"expected": "'bug' or 'idea'"}}.
     Fields inside fields work too (loc ["body", "address", "zip"]), and missing ones are added.
+    Text fields get `text`: pass the planted secret, so it still lands somewhere even when the
+    only text field is inside a nested object.
     Returns the corrected body, or None if the answer gives nothing to fix.
     """
     if body is None:
@@ -445,7 +453,7 @@ def fix_types_from_422(body: dict[str, Any] | None, reply: str, amount: float = 
         loc = list(error.get("loc") or [])
         if len(loc) < 2 or loc[0] != "body" or not all(isinstance(part, str) for part in loc[1:]):
             continue
-        value = _value_for(error, amount)
+        value = _value_for(error, amount, text)
         if value is None:
             continue
         holder = fixed
@@ -464,6 +472,7 @@ def send_fixing_types(
     status_and_text: Callable[[Any], tuple[int | None, str]],
     body: dict[str, Any] | None,
     amount: float = 100.0,
+    text: str = _TEXT,
 ) -> tuple[Any, dict[str, Any] | None]:
     """Send body; while the app answers 422 with fixable fields, fix them and send again.
 
@@ -471,10 +480,10 @@ def send_fixing_types(
     """
     reply = send_body(body)
     for _ in range(_MAX_FIX_ROUNDS):
-        status, text = status_and_text(reply)
+        status, reply_text = status_and_text(reply)
         if status != 422:
             break
-        fixed = fix_types_from_422(body, text, amount)
+        fixed = fix_types_from_422(body, reply_text, amount, text)
         if fixed is None:
             break
         body = fixed
@@ -512,6 +521,7 @@ def plant_object(
             lambda r: (r.status_code, r.text),
             body,
             amount,
+            text=secret,
         )
     else:
         response = client.post(route, json=body, headers=owner.headers)
@@ -535,7 +545,10 @@ def plant_object(
                     break
                 except (TypeError, ValueError):
                     pass
-    return PlantedObject(object=object_name, id=object_id, owner_role=owner.role, secret=secret)
+    return PlantedObject(
+        object=object_name, id=object_id, owner_role=owner.role, secret=secret,
+        create_route=route, create_body=body,
+    )
 
 
 def plant_invoice(client: httpx.Client, owner: Account, amount: float = 100.0) -> PlantedObject:

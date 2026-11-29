@@ -750,6 +750,18 @@ def _build_write_payload(
     return None
 
 
+def _route_request_model(cell: dict[str, Any], facts: dict[str, Any] | None) -> str | None:
+    """The request body model facts.json lists for this cell's route and method, if any."""
+    for route_entry in (facts or {}).get("routes") or []:
+        if (
+            isinstance(route_entry, dict)
+            and route_entry.get("route") == cell.get("route")
+            and str(route_entry.get("method", "")).upper() == str(cell.get("method", "")).upper()
+        ):
+            return route_entry.get("request_model") or None
+    return None
+
+
 def _find_create_route_for_object(
     obj_name: str,
     all_cells: list[dict[str, Any]] | None,
@@ -809,6 +821,7 @@ def _plant_extra_object(
             ),
             lambda reply: (reply.status_code, reply.text),
             payload,
+            text=secret,
         )
     except httpx.HTTPError:
         return None
@@ -819,7 +832,21 @@ def _plant_extra_object(
         obj_id = int(data["id"])
     except (ValueError, KeyError, TypeError):
         return None
-    return PlantedObject(object=obj_name, id=obj_id, owner_role="owner", secret=secret)
+    return PlantedObject(
+        object=obj_name, id=obj_id, owner_role="owner", secret=secret,
+        create_route=create_route, create_body=payload,
+    )
+
+
+def _repro_setup(planted: PlantedObject | None) -> dict[str, Any] | None:
+    """How a repro script can make its own copy of the object: the create route and body.
+
+    The planted secret is swapped for a plain word, so the script never repeats it.
+    """
+    if planted is None or not planted.create_route or planted.create_body is None:
+        return None
+    body = json.loads(json.dumps(planted.create_body).replace(planted.secret, "judge-demo"))
+    return {"route": planted.create_route, "body": body}
 
 
 def _status_and_body(reply: dict[str, Any]) -> tuple[int | None, str]:
@@ -898,9 +925,12 @@ def _execute_cell(
 
     cell_secret = target_obj.secret
     resolved_path = _resolve_path(cell["route"], object_id=target_obj.id)
-    write_payload = (
-        _build_write_payload(cell, facts=facts) if method in ("PUT", "PATCH") else None
+    # PUT / PATCH always carry a body; a POST like /orders/{id}/items only when facts.json
+    # says it takes one (POST /refunds/{id}/approve takes none).
+    takes_body = method in ("PUT", "PATCH") or (
+        method == "POST" and bool(_route_request_model(cell, facts))
     )
+    write_payload = _build_write_payload(cell, facts=facts) if takes_body else None
     # If the app answers 422 "wrong type" for our guessed body, fix those fields and resend.
     resp, write_payload = send_fixing_types(
         lambda body: send(
@@ -1034,8 +1064,12 @@ def run_engine(
 
         def run_one_cell(cell: dict[str, Any]) -> dict[str, Any]:
             result = with_unknown_reason(cell, test_one_cell(cell))
+            planted = session.objects.get(cell.get("object"))
             repro = build_repro(
-                result, normalized_url, own_tokens=getattr(session, "injected_tokens", False)
+                result,
+                normalized_url,
+                own_tokens=getattr(session, "injected_tokens", False),
+                setup=_repro_setup(planted),
             )
             if repro is not None:
                 result["poc"]["repro"] = repro  # commands a judge can run to see the leak

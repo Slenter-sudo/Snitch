@@ -65,3 +65,12 @@ def test_the_rules_alone_miss_them(shop, tmp_path, monkeypatch):
 def test_fixed_shop_has_no_breaches(shop, tmp_path, monkeypatch):
     monkeypatch.setenv("FIXED", "1")
     assert [r for r in _scan(shop, tmp_path, _llm_like_matrix) if r["breach"]] == []
+
+
+def test_approving_your_own_refund_gets_a_run_it_yourself_script(shop, tmp_path, monkeypatch):
+    monkeypatch.delenv("FIXED", raising=False)
+    approve = next(r for r in _scan(shop, tmp_path, _llm_like_matrix)
+                   if (r["method"], r["route"], r["role"]) == ("POST", "/refunds/{refund_id}/approve", "owner"))
+    bash = approve["poc"]["repro"]["bash"]
+    assert '-X POST "$BASE/refunds"' in bash and '"$BASE/refunds/$ID/approve"' in bash
+    assert "MARKER-" not in bash

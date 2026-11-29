@@ -19,5 +19,5 @@ Each app is scanned as written and again with FIXED=1 (any red cell there is a f
 | clinic (demo_apps/clinic) | llm | 2 / 2 | 0 | - | 6.4 | 9.4 | 5,868 |
 | shop (demo_apps/shop) | llm | 6 / 6 | 0 | - | 52.4 | 27.2 | 10,369 |
 
-Cost uses US$0.15 / US$0.6 per 1M input / output tokens (check the provider's current price); the token counts are exact.
+Cost uses US$0.15 / US$0.6 per 1M input / output tokens (Groq price, checked 2026-11-29); the token counts are exact.
 These are apps we wrote ourselves, so we know every hole; they are not a third-party benchmark.

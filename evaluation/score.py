@@ -40,7 +40,7 @@ from engine.core import run_engine  # noqa: E402
 from extractor.parser import extract_from_repo  # noqa: E402
 
 # Groq price for openai/gpt-oss-120b in US$ per 1M tokens (input, output).
-# Check https://console.groq.com/docs/pricing before quoting a $ figure; tokens are exact.
+# Checked on groq.com/pricing on 2026-11-29: $0.15 input, $0.60 output; tokens are exact.
 PRICE_PER_M = (0.15, 0.60)
 
 # Every real breach, as (method, route, role). Written by hand from each app's code.
@@ -247,7 +247,7 @@ def write_report(report: dict[str, Any], path: str) -> None:
                      f"{', '.join(r['missed']) or '-'} | {r['seconds']['inference']} | {r['seconds']['scan']} | "
                      f"{tokens:,} |")
     lines += ["", f"Cost uses US${PRICE_PER_M[0]} / US${PRICE_PER_M[1]} per 1M input / output tokens "
-              "(check the provider's current price); the token counts are exact.",
+              "(Groq price, checked 2026-11-29); the token counts are exact.",
               "These are apps we wrote ourselves, so we know every hole; they are not a third-party benchmark.", ""]
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
