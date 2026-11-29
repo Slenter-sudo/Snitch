@@ -704,3 +704,115 @@ def test_engine_plants_and_tests_writes_with_typed_fields(tmp_path):
     put = by_cell[("PUT", "/tickets/{id}", "other")]
     assert put["status"] == "UNKNOWN" and "HTTP 200" in put["unknown_reason"]
     assert tickets[1]["kind"] == "bug" and tickets[1]["hours"] == 1  # the planted ticket was really changed
+
+
+def test_secret_still_lands_when_the_only_text_field_is_nested():
+    """{"meta": {"note": ...}}: after meta becomes {}, the missing note gets the secret."""
+    from fastapi import Depends, FastAPI, Header
+    from fastapi.testclient import TestClient
+    from pydantic import BaseModel
+
+    from provisioner.core import Account, fix_types_from_422, plant_object
+
+    step = fix_types_from_422({"meta": "MARKER-x"},
+                              _detail({"loc": ["body", "meta", "note"], "type": "missing"}), text="MARKER-x")
+    assert step == {"meta": {"note": "MARKER-x"}}
+
+    app = FastAPI()
+
+    class Meta(BaseModel):
+        note: str
+
+    class ThingIn(BaseModel):
+        meta: Meta
+
+    def me(authorization: str = Header()) -> str:
+        return authorization
+
+    @app.post("/things")
+    def make(body: ThingIn, _: str = Depends(me)) -> dict:
+        return {"id": 1, "meta": body.meta.model_dump()}
+
+    facts = {"models": [{"name": "Thing", "fields": ["id", "meta"]}],
+             "routes": [{"route": "/things", "method": "POST", "object": "Thing"}]}
+    owner = Account(role="owner", email="a@x.test", password="", token="t")
+    with TestClient(app) as client:
+        planted = plant_object(client, owner, object_name="Thing", route="/things", facts=facts)
+    assert planted.create_route == "/things"
+    assert planted.create_body == {"meta": {"note": planted.secret}}
+
+
+def test_engine_sends_a_body_to_a_post_with_an_id_when_it_takes_one(tmp_path):
+    """POST /orders/{id}/notes takes a body: without one the app answers 422 and the hole hides."""
+    import secrets as _secrets
+
+    from fastapi import Depends, FastAPI, Header, HTTPException
+    from fastapi.testclient import TestClient
+    from pydantic import BaseModel
+
+    from engine.core import run_engine
+    from inference.agent import infer_intended_matrix_heuristic
+
+    app = FastAPI()
+    users: dict[int, dict] = {}
+    tokens: dict[str, int] = {}
+    orders: dict[int, dict] = {}
+
+    class Login(BaseModel):
+        email: str
+        password: str
+
+    class OrderIn(BaseModel):
+        items: str
+
+    class NoteIn(BaseModel):
+        text: str
+
+    def me(authorization: str = Header(default="")) -> dict:
+        uid = tokens.get(authorization.removeprefix("Bearer "))
+        if uid is None:
+            raise HTTPException(401)
+        return users[uid]
+
+    @app.post("/signup")
+    def signup(body: Login) -> dict:
+        uid = len(users) + 1
+        users[uid] = {"id": uid, "email": body.email, "role": "user"}
+        return users[uid]
+
+    @app.post("/login")
+    def login(body: Login) -> dict:
+        uid = next(u["id"] for u in users.values() if u["email"] == body.email)
+        token = _secrets.token_hex(8)
+        tokens[token] = uid
+        return {"token": token}
+
+    @app.post("/orders")
+    def create(body: OrderIn, user: dict = Depends(me)) -> dict:
+        order = {"id": len(orders) + 1, "owner_id": user["id"], "items": body.items, "notes": []}
+        orders[order["id"]] = order
+        return order
+
+    @app.post("/orders/{id}/notes")
+    def add_note(id: int, body: NoteIn, user: dict = Depends(me)) -> dict:
+        orders[id]["notes"].append(body.text)  # hole: no owner check
+        return orders[id]
+
+    route = {"object": "Order", "requires_auth": True, "guards": ["me"], "ownership_field": "owner_id"}
+    facts = {
+        "models": [{"name": "Order", "fields": ["id", "owner_id", "items"], "ownership_field": "owner_id"},
+                   {"name": "NoteIn", "fields": ["text"]}],
+        "routes": [
+            {"route": "/signup", "method": "POST", "path_params": [], "requires_auth": False, "guards": []},
+            {"route": "/login", "method": "POST", "path_params": [], "requires_auth": False, "guards": []},
+            {**route, "route": "/orders", "method": "POST", "path_params": []},
+            {**route, "route": "/orders/{id}/notes", "method": "POST", "path_params": ["id"],
+             "request_model": "NoteIn"},
+        ],
+    }
+    with TestClient(app) as client:
+        results = run_engine(output_file=str(tmp_path / "results.json"), client=client, facts=facts,
+                             intended_matrix=infer_intended_matrix_heuristic(facts))
+    note = next(r for r in results if (r["method"], r["route"], r["role"]) == ("POST", "/orders/{id}/notes", "other"))
+    assert "-d '{\"text\":" in note["poc"]["curl"]  # the body went out
+    assert note["status"] == "BREACH"  # and the answer carries the owner's planted secret

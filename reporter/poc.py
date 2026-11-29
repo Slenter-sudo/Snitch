@@ -11,12 +11,15 @@ Two versions: bash (macOS / Linux) and PowerShell (Windows). Nothing secret is i
 the judge account is new and only exists in the scanned app.
 
 A red cell gets a script only when a brand-new user can repeat it, which is true for the
-"other" and "anon" roles and for role changes (a user making itself admin). For other
-roles (for example a leak that needs the admin login) the script is left out.
+"other" and "anon" roles and for role changes (a user making itself admin). An "owner"
+cell (a normal user doing a staff-only action on their own object, like approving their
+own refund) gets one too when Snitch knows how the object was made: the script first makes
+the new user's own object, then sends the request on it. For other roles (for example a
+leak that needs the admin login) the script is left out.
 
 With --tokens the app may have no sign-up route, so the script does not sign up anyone:
-it asks you to paste the userB token you gave Snitch, and role changes get no script
-(Snitch skips them in that mode, so it never changes your real account).
+it asks you to paste the userB token you gave Snitch. Role changes and "owner" cells get
+no script there, so it never changes your real account or adds data to it.
 """
 
 from __future__ import annotations
@@ -53,6 +56,11 @@ def parse_curl(curl: str, base_url: str) -> tuple[str, str, dict[str, Any] | Non
     return match["method"], match["url"][len(base_url):] or "/", body
 
 
+def _object_path(route_template: str, placeholder: str) -> str | None:
+    """/refunds/{refund_id}/approve -> /refunds/<placeholder>/approve; None if not one id."""
+    return _PARAM.sub(placeholder, route_template) if len(_PARAM.findall(route_template)) == 1 else None
+
+
 def is_role_change(result: dict[str, Any]) -> bool:
     return result.get("action") == "update_role" or str(result.get("route", "")).rstrip("/").endswith("/role")
 
@@ -63,6 +71,11 @@ def _self_path(route_template: str, placeholder: str) -> str:
 
 
 def expected_text(result: dict[str, Any], body: dict[str, Any] | None) -> str:
+    if result.get("role") == "owner" and not is_role_change(result):
+        return (
+            "the app does it and answers with the object, not a 403 error, so a normal user "
+            "just did something only staff should do"
+        )
     marker = _MARKER.search(str(result.get("poc", {}).get("response", "")))
     if marker:
         return f"the answer contains {marker.group(0)}, the secret Snitch planted in another user's data"
@@ -71,10 +84,16 @@ def expected_text(result: dict[str, Any], body: dict[str, Any] | None) -> str:
     return "the app answers with HTTP 200 instead of 401 or 403"
 
 
-def build_repro(result: dict[str, Any], base_url: str, own_tokens: bool = False) -> dict[str, str] | None:
+def build_repro(
+    result: dict[str, Any],
+    base_url: str,
+    own_tokens: bool = False,
+    setup: dict[str, Any] | None = None,
+) -> dict[str, str] | None:
     """{"bash": "...", "powershell": "..."} for a red cell, or None if it cannot be repeated.
 
     own_tokens: the scan ran with --tokens, so use the person's own userB token, no sign-up.
+    setup: {"route": "/refunds", "body": {...}}, how to make the object, for "owner" cells.
     """
     if not result.get("breach"):
         return None
@@ -84,10 +103,16 @@ def build_repro(result: dict[str, Any], base_url: str, own_tokens: bool = False)
     method, path, body = parsed
     role = result.get("role")
     role_change = is_role_change(result)
+    make = None  # (create route, create body) when the new user first makes their own object
     if role == "anon":
         needs_user = False
     elif role == "other" or role_change:
         needs_user = True
+    elif role == "owner" and setup and setup.get("route") and not own_tokens:
+        if _object_path(result["route"], "X") is None:
+            return None
+        needs_user = True
+        make = (str(setup["route"]), setup.get("body"))
     else:
         return None  # e.g. needs the admin login: a brand-new user cannot show it
     if own_tokens and role_change:
@@ -97,15 +122,19 @@ def build_repro(result: dict[str, Any], base_url: str, own_tokens: bool = False)
     # "localhost" can mean IPv6 (::1) on Windows, which an app bound to 127.0.0.1 never answers.
     shown_base = base_url.replace("://localhost", "://127.0.0.1", 1)
     return {
-        "bash": _bash(shown_base, method, path, body, needs_user, role_change, result, expect, own_tokens),
+        "bash": _bash(
+            shown_base, method, path, body, needs_user, role_change, result, expect, own_tokens, make
+        ),
         "powershell": _powershell(
-            shown_base, method, path, body, needs_user, role_change, result, expect, own_tokens
+            shown_base, method, path, body, needs_user, role_change, result, expect, own_tokens, make
         ),
     }
 
 
 # --- bash (macOS / Linux) ----------------------------------------------------------------
-def _bash(base, method, path, body, needs_user, role_change, result, expect, own_tokens=False) -> str:
+def _bash(
+    base, method, path, body, needs_user, role_change, result, expect, own_tokens=False, make=None
+) -> str:
     token_expr = " or ".join(f'd.get("{k}")' for k in TOKEN_KEYS)
     lines = [f"BASE={shlex.quote(base)}"]
     if needs_user and own_tokens:
@@ -127,12 +156,31 @@ def _bash(base, method, path, body, needs_user, role_change, result, expect, own
             f'TOKEN=$(curl -s -X POST "$BASE{LOGIN_ROUTE}" -H \'Content-Type: application/json\' -d "$LOGIN" '
             f"| python3 -c 'import json,sys; d=json.load(sys.stdin); print({token_expr})')",
             "",
-            "# 3. Send the request Snitch flagged",
         ]
+        if make:
+            route, make_body = make
+            make_parts = [f'curl -s -X POST "$BASE{route}" -H "Authorization: Bearer $TOKEN"']
+            if make_body is not None:
+                make_parts.append("-H 'Content-Type: application/json'")
+                make_parts.append(f"-d {shlex.quote(json.dumps(make_body, separators=(',', ':')))}")
+            lines += [
+                "# 3. As that user, make their own object and keep its id",
+                "ID=$(" + " ".join(make_parts)
+                + " | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"id\"])')",
+                "",
+                "# 4. Send the request Snitch flagged, on that object",
+            ]
+        else:
+            lines += ["# 3. Send the request Snitch flagged"]
     else:
         lines += ["", "# Send the request Snitch flagged, without logging in"]
 
-    url_path = _self_path(result["route"], "$USER_ID") if role_change else path
+    if role_change:
+        url_path = _self_path(result["route"], "$USER_ID")
+    elif make:
+        url_path = _object_path(result["route"], "$ID")
+    else:
+        url_path = path
     parts = [f'curl -s -X {method} "$BASE{url_path}"']
     if needs_user:
         parts.append('-H "Authorization: Bearer $TOKEN"')
@@ -148,7 +196,9 @@ def _ps_quote(text: str) -> str:
     return "'" + text.replace("'", "''") + "'"
 
 
-def _powershell(base, method, path, body, needs_user, role_change, result, expect, own_tokens=False) -> str:
+def _powershell(
+    base, method, path, body, needs_user, role_change, result, expect, own_tokens=False, make=None
+) -> str:
     verb = method.capitalize()
     lines = [f"$Base = {_ps_quote(base)}"]
     if needs_user and own_tokens:
@@ -170,12 +220,32 @@ def _powershell(base, method, path, body, needs_user, role_change, result, expec
             f'$Reply = Invoke-RestMethod -Method Post -Uri "$Base{LOGIN_ROUTE}" -ContentType "application/json" -Body $Login',
             f"$Token = {token_expr}",
             "",
-            "# 3. Send the request Snitch flagged",
         ]
+        if make:
+            route, make_body = make
+            make_cmd = (
+                f'$Obj = Invoke-RestMethod -Method Post -Uri "$Base{route}" '
+                '-Headers @{ Authorization = "Bearer $Token" }'
+            )
+            if make_body is not None:
+                make_cmd += f" -ContentType \"application/json\" -Body {_ps_quote(json.dumps(make_body))}"
+            lines += [
+                "# 3. As that user, make their own object and keep its id",
+                make_cmd,
+                "",
+                "# 4. Send the request Snitch flagged, on that object",
+            ]
+        else:
+            lines += ["# 3. Send the request Snitch flagged"]
     else:
         lines += ["", "# Send the request Snitch flagged, without logging in"]
 
-    url_path = _self_path(result["route"], "$($User.id)") if role_change else path
+    if role_change:
+        url_path = _self_path(result["route"], "$($User.id)")
+    elif make:
+        url_path = _object_path(result["route"], "$($Obj.id)")
+    else:
+        url_path = path
     parts = [f'Invoke-RestMethod -Method {verb} -Uri "$Base{url_path}"']
     if needs_user:
         parts.append('-Headers @{ Authorization = "Bearer $Token" }')

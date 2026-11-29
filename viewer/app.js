@@ -328,7 +328,7 @@ function usesOwnToken(repro) {
 function runItYourself(repro) {
   const title = el("h3", { text: "Run it yourself" });
   if (!repro || typeof repro !== "object" || !repro.bash) {
-    return [title, el("p", { class: "hint", text: "No ready-made commands for this cell: it needs the admin login, or (with --tokens) it would change your real account's role." })];
+    return [title, el("p", { class: "hint", text: "No ready-made commands for this cell: it needs the admin login, or (with --tokens) it would change your real account or add data to it." })];
   }
   const os = { bash: "macOS / Linux (Terminal)", powershell: "Windows (PowerShell)" };
   const holder = el("div");
@@ -352,7 +352,7 @@ function runItYourself(repro) {
     title,
     el("p", { class: "hint", text: usesOwnToken(repro)
       ? "Keep the scanned app running, open a new terminal, put the userB token you gave Snitch in place of <your userB token>, paste these lines and press Enter. They send the same request, so you see the leak yourself."
-      : "Keep the scanned app running, open a new terminal, paste these lines and press Enter. They create a brand-new user and send the same request, so you see the leak yourself." }),
+      : "Keep the scanned app running, open a new terminal, paste these lines and press Enter. They create a brand-new user and send the same request, so you see the hole yourself." }),
     tabs,
     holder,
   ];
