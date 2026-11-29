@@ -101,6 +101,11 @@ def _write_group_key(cell: Cell) -> Any:
     return cell.get("object")
 
 
+def _is_role_write(cell: Cell) -> bool:
+    """True for role-escalation write cells that should run after normal object writes."""
+    return cell.get("action") == "update_role" or str(cell.get("route", "")).rstrip("/").endswith("/role")
+
+
 async def run_cells(
     cells: Iterable[Cell],
     execute: Executor,
@@ -145,10 +150,13 @@ async def run_cells(
     await asyncio.gather(*(run_one(i) for i in read_idx))
 
     write_groups: dict[Any, list[int]] = {}
+    role_write_groups: dict[Any, list[int]] = {}
     for i, c in enumerate(cells):
         if is_write_cell(c):
-            write_groups.setdefault(_write_group_key(c), []).append(i)
+            target_groups = role_write_groups if _is_role_write(c) else write_groups
+            target_groups.setdefault(_write_group_key(c), []).append(i)
     await asyncio.gather(*(run_in_order(group) for group in write_groups.values()))
+    await asyncio.gather(*(run_in_order(group) for group in role_write_groups.values()))
 
     return [
         r if r is not None else unknown_result(cells[i], "the cell was never run")
