@@ -46,7 +46,7 @@ uvicorn target_app.main:app --host 127.0.0.1 --port 8000
 python cli.py run --repo . --url :8000
 ```
 
-The results page opens in your browser and fills up while the scan runs. Red means a leak, green means safe, grey means unknown. Click a red square to see the request and the server's answer with the secret highlighted. Press Ctrl+C to stop.
+The results page opens in your browser and fills up while the scan runs. Red means a leak, green means safe, grey means unknown. Click a red square to see the server's answer with the secret highlighted, and commands you can copy into a terminal to see the leak yourself. Press Ctrl+C to stop.
 
 You should see 3 red squares: the second user can read the first user's invoice, and both users can make themselves admin.
 
@@ -97,7 +97,7 @@ Then go to http://127.0.0.1:8080/viewer/. For the saved example: http://127.0.0.
 - `contracts/` describes the JSON files that the parts pass to each other ([more](contracts/README.md)).
 - `demo/` has a saved scan result, so the results page can be shown without running a scan.
 - `tests/` has the tests. They start what they need by themselves.
-- `reporter/` is empty for now (see below).
+- `reporter/` writes, for each red square, commands you can paste into a terminal to see the leak yourself.
 - `conftest.py` lets the tests import the project, and `requirements.txt` lists the packages.
 
 The scan writes these files to `output/` (Git ignores this folder):
@@ -116,7 +116,7 @@ python -m pytest
 
 ## What does not work yet
 
-- There is no automatic fix suggestion yet (`reporter/`).
+- There is no automatic fix suggestion yet.
 - Only FastAPI apps are supported, and only routes added directly to `app`. Routes added through `APIRouter` with a prefix get the wrong path.
 - Role changes (BFLA) are found for routes that end in `/role`. Other kinds of admin-only actions are only checked by reading them, not by trying them.
 - For changes like PUT, Snitch cannot yet check what changed, so those squares stay grey.

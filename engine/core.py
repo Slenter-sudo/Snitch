@@ -26,6 +26,7 @@ from engine.orchestrator import DEFAULT_CELL_TIMEOUT, run_blocking_cells, unknow
 from extractor.parser import extract_from_repo
 from inference.agent import derive_action_name, infer_intended_matrix, validate_intended_matrix
 from oracle.verdict import verdict
+from reporter.poc import build_repro
 from provisioner.core import (
     PlantedObject,
     ProvisionError,
@@ -452,7 +453,8 @@ def _build_curl_cmd(
     """Format a reproducible curl command with placeholder auth tokens."""
     auth_flag = f" -H 'Authorization: Bearer <{role}_token>'" if has_auth else ""
     body_flag = (
-        f" -d '{json.dumps(json_body, separators=(',', ':'))}'"
+        # Without the Content-Type header curl sends form data and the app answers 422.
+        f" -H 'Content-Type: application/json' -d '{json.dumps(json_body, separators=(',', ':'))}'"
         if json_body is not None
         else ""
     )
@@ -986,18 +988,12 @@ def run_engine(
                 if planted is not None:
                     session.objects[obj_name] = planted
 
-        delete_indices_by_object: dict[str, list[int]] = {}
-        for i, c in enumerate(cells):
-            if str(c.get("method", "")).upper() == "DELETE" and c.get("object"):
-                delete_indices_by_object.setdefault(str(c["object"]), []).append(i)
-        last_delete_by_object = {
-            obj: cells[idxs[-1]]
-            for obj, idxs in delete_indices_by_object.items()
-            if len(idxs) > 1
-        }
-
         def run_one_cell(cell: dict[str, Any]) -> dict[str, Any]:
-            return with_unknown_reason(cell, test_one_cell(cell))
+            result = with_unknown_reason(cell, test_one_cell(cell))
+            repro = build_repro(result, normalized_url)
+            if repro is not None:
+                result["poc"]["repro"] = repro  # commands a judge can run to see the leak
+            return result
 
         def test_one_cell(cell: dict[str, Any]) -> dict[str, Any]:
             cell_session = session
@@ -1011,16 +1007,14 @@ def run_engine(
                 and obj_name not in session.objects
             ):
                 return unknown_result(cell, missing_object_reason(obj_name or "object"))
-            last_delete_cell = last_delete_by_object.get(obj_name)
             if (
-                last_delete_cell is not None
-                and method == "DELETE"
+                method == "DELETE"
                 and str(cell.get("intended", "")).upper() == "ALLOW"
                 and cell.get("role") in ("owner", "admin")
-                and cell is not last_delete_cell
             ):
-                # Give ALLOW DELETE cells before the final DELETE their own planted object
-                # so later DELETE cells don't hit an already-deleted shared object.
+                # An allowed delete really deletes, so it gets its own copy of the object.
+                # The planted object stays alive: later cells, and a judge running the
+                # "Run it yourself" commands after the scan, still find it (and its MARKER).
                 fresh_obj = _plant_extra_object(
                     obj_name, active_client, session, cells, loaded_facts
                 )

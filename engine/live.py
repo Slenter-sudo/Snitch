@@ -105,6 +105,13 @@ async def _page_closed(ws: WebSocket, wait: float) -> bool:
 def create_live_app(feed: LiveFeed, output_dir: str) -> FastAPI:
     app = FastAPI(title="Snitch live matrix", docs_url=None, redoc_url=None, openapi_url=None)
 
+    @app.middleware("http")
+    async def always_fresh(request, call_next):
+        # Browsers otherwise keep an old copy of the page between runs (e.g. on demo day).
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
     @app.get("/")
     def root() -> RedirectResponse:
         return RedirectResponse("/viewer/?live=1")

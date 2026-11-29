@@ -24,7 +24,7 @@ def test_sample_has_same_fields_as_contract():
     assert contract_fields == FIELDS
     for cell in load(SAMPLE):
         assert FIELDS <= set(cell) <= FIELDS | OPTIONAL_FIELDS
-        assert set(cell["poc"]) == {"curl", "response", "fix"}
+        assert {"curl", "response", "fix"} <= set(cell["poc"]) <= {"curl", "response", "fix", "repro"}
 
 
 def test_every_grey_sample_cell_says_why():
@@ -59,6 +59,13 @@ def test_sample_shows_all_three_colours_and_full_grid():
     rows = {(c["object"], c["action"]) for c in cells}
     roles = {c["role"] for c in cells}
     assert len(cells) == len(rows) * len(roles)  # no gaps
+
+
+def test_every_red_sample_cell_can_be_run_by_a_judge():
+    for cell in load(SAMPLE):
+        if cell["breach"]:
+            assert set(cell["poc"]["repro"]) == {"bash", "powershell"}
+            assert "<" not in cell["poc"]["repro"]["bash"].split("# Expected")[0]  # no placeholder token
 
 
 def test_sample_never_contains_real_tokens():

@@ -127,7 +127,9 @@ def test_page_gets_events_live_and_a_late_page_gets_the_history(live):
 def test_server_serves_the_page_and_only_the_result_files(live):
     _, server = live
     base = f"http://127.0.0.1:{server.port}"
-    assert "Snitch authorization matrix" in httpx.get(f"{base}/viewer/").text
+    page = httpx.get(f"{base}/viewer/")
+    assert "Snitch authorization matrix" in page.text
+    assert page.headers["cache-control"] == "no-cache"  # never an old copy of the page
     assert httpx.get(f"{base}/output/results.json").status_code == 200
     assert httpx.get(f"{base}/output/facts.json").status_code == 404  # not on the allow list
     assert httpx.get(f"{base}/output/..%2F.env").status_code == 404

@@ -1,0 +1,153 @@
+"""Reporter: every red cell comes with commands a judge can run to see the leak.
+
+The end-to-end test does exactly what a judge does: scans the real demo app, takes the
+bash commands from results.json, runs them in a shell, and looks for the leaked MARKER.
+"""
+
+import json
+import os
+import shutil
+import socket
+import subprocess
+import threading
+import time
+
+import pytest
+import uvicorn
+
+from engine.core import _build_curl_cmd, run_engine
+from extractor.parser import extract_from_repo
+from inference.agent import infer_intended_matrix_heuristic
+from reporter.poc import build_repro, parse_curl
+from target_app.main import ADMIN_EMAIL, ADMIN_PASSWORD, app, reset_state
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BASE = "http://localhost:8000"
+
+
+def red(method="GET", route="/invoices/{id}", role="other", curl=None, response="", action="read"):
+    return {
+        "object": "Invoice", "action": action, "route": route, "method": method, "role": role,
+        "intended": "DENY", "status": "BREACH", "breach": True,
+        "poc": {"curl": curl or f"curl -X {method} {BASE}/invoices/5 -H 'Authorization: Bearer <{role}_token>'",
+                "response": response, "fix": ""},
+    }
+
+
+# --- small pieces ------------------------------------------------------------------------
+
+
+def test_curl_with_a_body_says_it_is_json():
+    curl = _build_curl_cmd(BASE, "/users/3/role", "PUT", "other", has_auth=True, json_body={"role": "admin"})
+    assert "-H 'Content-Type: application/json' -d '{\"role\":\"admin\"}'" in curl
+
+
+@pytest.mark.parametrize("has_auth,body", [(True, None), (False, None), (True, {"role": "admin"})])
+def test_parse_curl_reads_back_what_the_engine_wrote(has_auth, body):
+    curl = _build_curl_cmd(BASE, "/users/3/role", "PUT", "other", has_auth=has_auth, json_body=body)
+    assert parse_curl(curl, BASE) == ("PUT", "/users/3/role", body)
+
+
+def test_only_red_cells_that_a_new_user_can_repeat_get_commands():
+    assert build_repro({**red(), "breach": False, "status": "SAFE"}, BASE) is None
+    assert build_repro(red(role="admin"), BASE) is None  # needs the admin login
+    assert build_repro(red(role="owner"), BASE) is None
+    assert build_repro(red(role="other"), BASE) is not None
+    role_change = red("PUT", "/users/{user_id}/role", "owner", action="update_role",
+                      curl=_build_curl_cmd(BASE, "/users/9/role", "PUT", "owner", has_auth=True,
+                                           json_body={"role": "admin"}))
+    assert build_repro(role_change, BASE) is not None
+
+
+def test_commands_never_contain_a_snitch_token_and_use_ipv4():
+    repro = build_repro(red(response='{"note":"MARKER-abc123"}'), BASE)
+    for script in repro.values():
+        assert "<other_token>" not in script and "localhost" not in script
+        assert "http://127.0.0.1:8000" in script
+        assert "MARKER-abc123" in script  # says what to look for
+    assert "elseif" in repro["powershell"] and "else if" not in repro["powershell"]
+
+
+def test_anon_leak_needs_no_login():
+    curl = f"curl -X GET {BASE}/invoices/5"
+    repro = build_repro(red(role="anon", curl=curl), BASE)
+    assert "signup" not in repro["bash"] and "TOKEN" not in repro["bash"]
+    assert 'curl -s -X GET "$BASE/invoices/5"' in repro["bash"]
+
+
+# --- the "done when": a judge runs the commands and sees the leak ------------------------
+
+
+@pytest.fixture()
+def demo_app(monkeypatch):
+    monkeypatch.delenv("FIXED", raising=False)
+    reset_state()
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not server.started:
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    yield port
+    server.should_exit = True
+    thread.join(timeout=5)
+
+
+@pytest.mark.skipif(not (shutil.which("bash") and shutil.which("curl")) or os.name == "nt",
+                    reason="needs bash and curl (macOS / Linux)")
+def test_judge_runs_the_commands_and_sees_the_leak(demo_app, tmp_path):
+    facts = extract_from_repo(ROOT, output_file=str(tmp_path / "facts.json"))
+    results = run_engine(
+        output_file=str(tmp_path / "results.json"),
+        base_url=f"http://127.0.0.1:{demo_app}",
+        facts=facts,
+        intended_matrix=infer_intended_matrix_heuristic(facts),
+        admin_email=ADMIN_EMAIL,
+        admin_password=ADMIN_PASSWORD,
+    )
+    saved = json.loads((tmp_path / "results.json").read_text(encoding="utf-8"))
+    reds = [r for r in saved if r["breach"]]
+    assert reds and all("repro" in r["poc"] for r in reds) and saved == results
+
+    for r in reds:
+        out = subprocess.run(["bash", "-c", r["poc"]["repro"]["bash"]],
+                             capture_output=True, text=True, timeout=30).stdout
+        if r["secret_found"]:
+            marker = next(w for w in r["poc"]["response"].replace('"', " ").split() if w.startswith("MARKER-"))
+            assert marker in out, out  # the judge sees the same planted secret
+        else:
+            assert '"role":"admin"' in out, out  # the judge made themselves admin
+
+
+@pytest.mark.parametrize("use_matrix", [True, False])
+def test_planted_object_survives_the_scan(tmp_path, monkeypatch, use_matrix):
+    """Allowed deletes use their own copy, so the leaked object is still there for a judge.
+
+    Without the intended matrix, admin's DELETE is the last delete cell: before the fix
+    it deleted the planted invoice and "Run it yourself" then got 404.
+    """
+    from fastapi.testclient import TestClient
+
+    from target_app.main import INVOICES
+
+    monkeypatch.delenv("FIXED", raising=False)
+    facts = extract_from_repo(ROOT, output_file=str(tmp_path / "facts.json"))
+    reset_state()
+    with TestClient(app) as client:
+        results = run_engine(
+            output_file=str(tmp_path / "results.json"),
+            client=client,
+            facts=facts,
+            intended_matrix=infer_intended_matrix_heuristic(facts) if use_matrix else None,
+            admin_email=ADMIN_EMAIL,
+            admin_password=ADMIN_PASSWORD,
+        )
+    admin_delete = next(r for r in results if r["method"] == "DELETE" and r["role"] == "admin")
+    assert admin_delete["status"] == "SAFE"  # the delete was still really tested
+    leak = next(r for r in results if r["breach"] and r["route"] == "/invoices/{id}")
+    _, path, _ = parse_curl(leak["poc"]["curl"], BASE)
+    assert int(path.rsplit("/", 1)[1]) in INVOICES  # the planted invoice is still there
