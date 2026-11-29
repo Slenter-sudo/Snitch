@@ -11,17 +11,33 @@ from inference.agent import (
     is_low_confidence,
     validate_intended_matrix,
 )
+from reporter.fixer import (
+    DEFAULT_FIX_MODEL,
+    FixError,
+    FixSession,
+    extract_route_code,
+    populate_fixes,
+    suggest_fix,
+    suggest_fix_heuristic,
+)
 
 __all__ = [
+    "DEFAULT_FIX_MODEL",
     "DEFAULT_MODEL",
+    "FixError",
+    "FixSession",
     "InferenceError",
     "LOW_CONFIDENCE_THRESHOLD",
     "ROLES",
     "VERIFY_TAG",
     "derive_action_name",
+    "extract_route_code",
     "get_low_confidence_cells",
     "infer_intended_matrix",
     "infer_intended_matrix_heuristic",
     "is_low_confidence",
+    "populate_fixes",
+    "suggest_fix",
+    "suggest_fix_heuristic",
     "validate_intended_matrix",
 ]

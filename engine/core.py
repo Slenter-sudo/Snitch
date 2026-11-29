@@ -26,6 +26,7 @@ from engine.orchestrator import DEFAULT_CELL_TIMEOUT, run_blocking_cells, unknow
 from extractor.parser import extract_from_repo
 from inference.agent import derive_action_name, infer_intended_matrix, validate_intended_matrix
 from oracle.verdict import verdict
+from reporter.fixer import FixSession
 from reporter.poc import build_repro
 from provisioner.core import (
     PlantedObject,
@@ -988,11 +989,17 @@ def run_engine(
                 if planted is not None:
                     session.objects[obj_name] = planted
 
+        fixer = FixSession(facts=loaded_facts, repo_path=repo_path or REPO_ROOT)
+
         def run_one_cell(cell: dict[str, Any]) -> dict[str, Any]:
             result = with_unknown_reason(cell, test_one_cell(cell))
             repro = build_repro(result, normalized_url)
             if repro is not None:
                 result["poc"]["repro"] = repro  # commands a judge can run to see the leak
+            if result.get("breach") and not result.get("poc", {}).get("fix"):
+                fix_text = fixer.fix_for(result)
+                if fix_text:
+                    result["poc"]["fix"] = fix_text
             return result
 
         def test_one_cell(cell: dict[str, Any]) -> dict[str, Any]:
@@ -1077,6 +1084,7 @@ def run_engine(
 
     coverage = build_coverage(loaded_facts, results)
     write_coverage_json(coverage, coverage_path_for(output_file))
+    fixer.announce()
     breaches = sum(1 for item in results if item["breach"])
     print(f"The {output_file} file records {len(results)} cells ({breaches} BREACH)")
     print(f"Coverage: {coverage_line(coverage)}")
