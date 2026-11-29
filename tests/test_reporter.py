@@ -121,3 +121,33 @@ def test_judge_runs_the_commands_and_sees_the_leak(demo_app, tmp_path):
             assert marker in out, out  # the judge sees the same planted secret
         else:
             assert '"role":"admin"' in out, out  # the judge made themselves admin
+
+
+@pytest.mark.parametrize("use_matrix", [True, False])
+def test_planted_object_survives_the_scan(tmp_path, monkeypatch, use_matrix):
+    """Allowed deletes use their own copy, so the leaked object is still there for a judge.
+
+    Without the intended matrix, admin's DELETE is the last delete cell: before the fix
+    it deleted the planted invoice and "Run it yourself" then got 404.
+    """
+    from fastapi.testclient import TestClient
+
+    from target_app.main import INVOICES
+
+    monkeypatch.delenv("FIXED", raising=False)
+    facts = extract_from_repo(ROOT, output_file=str(tmp_path / "facts.json"))
+    reset_state()
+    with TestClient(app) as client:
+        results = run_engine(
+            output_file=str(tmp_path / "results.json"),
+            client=client,
+            facts=facts,
+            intended_matrix=infer_intended_matrix_heuristic(facts) if use_matrix else None,
+            admin_email=ADMIN_EMAIL,
+            admin_password=ADMIN_PASSWORD,
+        )
+    admin_delete = next(r for r in results if r["method"] == "DELETE" and r["role"] == "admin")
+    assert admin_delete["status"] == "SAFE"  # the delete was still really tested
+    leak = next(r for r in results if r["breach"] and r["route"] == "/invoices/{id}")
+    _, path, _ = parse_curl(leak["poc"]["curl"], BASE)
+    assert int(path.rsplit("/", 1)[1]) in INVOICES  # the planted invoice is still there

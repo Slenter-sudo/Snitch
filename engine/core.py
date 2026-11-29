@@ -988,16 +988,6 @@ def run_engine(
                 if planted is not None:
                     session.objects[obj_name] = planted
 
-        delete_indices_by_object: dict[str, list[int]] = {}
-        for i, c in enumerate(cells):
-            if str(c.get("method", "")).upper() == "DELETE" and c.get("object"):
-                delete_indices_by_object.setdefault(str(c["object"]), []).append(i)
-        last_delete_by_object = {
-            obj: cells[idxs[-1]]
-            for obj, idxs in delete_indices_by_object.items()
-            if len(idxs) > 1
-        }
-
         def run_one_cell(cell: dict[str, Any]) -> dict[str, Any]:
             result = with_unknown_reason(cell, test_one_cell(cell))
             repro = build_repro(result, normalized_url)
@@ -1017,16 +1007,14 @@ def run_engine(
                 and obj_name not in session.objects
             ):
                 return unknown_result(cell, missing_object_reason(obj_name or "object"))
-            last_delete_cell = last_delete_by_object.get(obj_name)
             if (
-                last_delete_cell is not None
-                and method == "DELETE"
+                method == "DELETE"
                 and str(cell.get("intended", "")).upper() == "ALLOW"
                 and cell.get("role") in ("owner", "admin")
-                and cell is not last_delete_cell
             ):
-                # Give ALLOW DELETE cells before the final DELETE their own planted object
-                # so later DELETE cells don't hit an already-deleted shared object.
+                # An allowed delete really deletes, so it gets its own copy of the object.
+                # The planted object stays alive: later cells, and a judge running the
+                # "Run it yourself" commands after the scan, still find it (and its MARKER).
                 fresh_obj = _plant_extra_object(
                     obj_name, active_client, session, cells, loaded_facts
                 )
