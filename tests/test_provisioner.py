@@ -478,15 +478,48 @@ def test_run_engine_and_cli_with_tokens_work_when_signup_is_disabled(tmp_path, m
 
     assert len(results) == 20
     breaches = {(r["method"], r["route"], r["role"]) for r in results if r["breach"]}
-    assert breaches == {
-        ("GET", "/invoices/{id}", "other"),
-        ("PUT", "/users/{user_id}/role", "owner"),
-        ("PUT", "/users/{user_id}/role", "other"),
-    }
+    assert breaches == {("GET", "/invoices/{id}", "other")}
+
+    # Role-escalation cells must be skipped in --tokens mode so real accounts never become admin.
+    role_cells = [r for r in results if r["route"] == "/users/{user_id}/role"]
+    assert len(role_cells) == 4
+    for rc in role_cells:
+        assert rc["status"] == "UNKNOWN"
+        assert "would change your real account's role" in rc["unknown_reason"]
+
     delete_other = next(
         r for r in results if (r["method"], r["route"], r["role"]) == ("DELETE", "/invoices/{id}", "other")
     )
-    # Role escalation ran AFTER DELETE /invoices/{id}, so 'other' was still a non-admin user during DELETE.
     assert delete_other["status"] == "SAFE"
-    assert USERS[u_a.id].role == "admin"  # both owner & other updated role via BFLA
-    assert USERS[u_b.id].role == "admin"
+    assert USERS[u_a.id].role == "user"
+    assert USERS[u_b.id].role == "user"
+
+
+def test_tokens_can_be_loaded_from_snitch_tokens_env_and_tokens_file(tmp_path, monkeypatch):
+    import cli
+    from provisioner import load_tokens_file, resolve_tokens
+
+    kv_file = tmp_path / "tokens.env"
+    kv_file.write_text("# staging tokens\nuserA=tok-env-a\nuserB='tok-env-b'\n", encoding="utf-8")
+    assert load_tokens_file(kv_file) == {"owner": "tok-env-a", "other": "tok-env-b"}
+
+    json_file = tmp_path / "tokens.json"
+    json_file.write_text('{"owner": "tok-json-a", "other": "tok-json-b", "admin": "tok-adm"}', encoding="utf-8")
+    assert load_tokens_file(json_file) == {
+        "owner": "tok-json-a",
+        "other": "tok-json-b",
+        "admin": "tok-adm",
+    }
+    assert resolve_tokens(tokens_file=json_file) == {
+        "owner": "tok-json-a",
+        "other": "tok-json-b",
+        "admin": "tok-adm",
+    }
+
+    monkeypatch.setenv("SNITCH_TOKENS", "userA=env-a userB=env-b")
+    assert resolve_tokens() == {"owner": "env-a", "other": "env-b"}
+
+    parsed = cli.build_parser().parse_args(
+        ["run", "--repo", ".", "--url", ":8000", "--tokens-file", str(kv_file), "--no-live"]
+    )
+    assert parsed.tokens_file == str(kv_file)

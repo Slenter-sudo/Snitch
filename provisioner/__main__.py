@@ -26,12 +26,23 @@ def main() -> int:
         metavar="ROLE=TOKEN",
         help="Skip signup/login and use pre-issued tokens (e.g. --tokens userA=xxx userB=yyy)",
     )
+    parser.add_argument(
+        "--tokens-file",
+        default=None,
+        help="Path to a JSON or KEY=VALUE file with pre-issued tokens",
+    )
     parser.add_argument("--seed-out", default="output/seed.json", help="where to save the seed map")
     args = parser.parse_args()
 
     try:
         with httpx.Client(base_url=args.url, timeout=10) as client:
-            session = provision(client, args.admin_email, args.admin_password, tokens=args.tokens)
+            session = provision(
+                client,
+                args.admin_email,
+                args.admin_password,
+                tokens=args.tokens,
+                tokens_file=args.tokens_file,
+            )
     except (httpx.HTTPError, ProvisionError) as exc:
         print(f"Provisioning failed: {exc}")
         return 1

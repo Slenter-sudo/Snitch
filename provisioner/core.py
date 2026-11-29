@@ -204,6 +204,56 @@ def parse_tokens(raw_tokens: dict[str, str] | Iterable[str] | str) -> dict[str, 
     return parsed
 
 
+def load_tokens_file(path: str | os.PathLike[str]) -> dict[str, str]:
+    """Load role tokens from a JSON object file or a KEY=VALUE text file (# comments allowed)."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            content = f.read()
+    except OSError as exc:
+        raise ProvisionError(f"could not read tokens file {path}: {exc}") from exc
+
+    stripped = content.strip()
+    if not stripped:
+        raise ProvisionError(f"tokens file is empty: {path}")
+
+    if stripped.startswith("{"):
+        try:
+            data = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise ProvisionError(f"invalid JSON in tokens file {path}: {exc}") from exc
+        if not isinstance(data, dict):
+            raise ProvisionError(f"tokens file {path} must contain a JSON object")
+        return parse_tokens(data)
+
+    entries: list[str] = []
+    for raw_line in stripped.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" in line:
+            key, val = line.split("=", 1)
+            val = val.strip().strip('"').strip("'")
+            entries.append(f"{key.strip()}={val}")
+        else:
+            entries.append(line)
+    return parse_tokens(entries)
+
+
+def resolve_tokens(
+    tokens: dict[str, str] | Iterable[str] | str | None = None,
+    tokens_file: str | os.PathLike[str] | None = None,
+) -> dict[str, str] | None:
+    """Resolve injected tokens from explicit args, --tokens-file, or SNITCH_TOKENS env var."""
+    if tokens is not None:
+        return parse_tokens(tokens)
+    if tokens_file is not None:
+        return load_tokens_file(tokens_file)
+    env_tokens = os.environ.get("SNITCH_TOKENS", "").strip()
+    if env_tokens:
+        return parse_tokens(env_tokens)
+    return None
+
+
 def signup_and_login(client: httpx.Client, role: str, run_id: str, label: str | None = None) -> Account:
     """Create a brand-new user through POST /signup, then POST /login, and return it with its token."""
     email = f"snitch-{run_id}-{label or role}@{EMAIL_DOMAIN}"
@@ -386,8 +436,9 @@ def provision(
     run_id: str | None = None,
     facts: dict[str, Any] | str | os.PathLike[str] | None = None,
     tokens: dict[str, str] | Iterable[str] | str | None = None,
+    tokens_file: str | os.PathLike[str] | None = None,
 ) -> Session:
-    """Create userA ("owner") and userB ("other") (or use injected `tokens` skipping signup/login),
+    """Create userA ("owner") and userB ("other") (or use injected tokens skipping signup/login),
     optionally log in the admin, and plant one object per user per creatable resource in `facts`.
 
     Every auto-provisioned run uses new e-mail addresses, so scanning the same app twice
@@ -396,8 +447,8 @@ def provision(
     if bool(admin_email) != bool(admin_password):
         raise ProvisionError("give both admin_email and admin_password, or neither")
 
-    if tokens is not None:
-        parsed_tokens = parse_tokens(tokens)
+    parsed_tokens = resolve_tokens(tokens=tokens, tokens_file=tokens_file)
+    if parsed_tokens is not None:
         session = Session(run_id=run_id or new_run_id(), injected_tokens=True)
         session.accounts["owner"] = Account(
             role="owner",

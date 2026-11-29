@@ -414,6 +414,7 @@ def _open_target_session(
     admin_password: str | None = None,
     facts: dict[str, Any] | None = None,
     tokens: dict[str, str] | Iterable[str] | str | None = None,
+    tokens_file: str | os.PathLike[str] | None = None,
 ) -> tuple[httpx.Client, Any]:
     """Connect to the running target HTTP server (trying 127.0.0.1 for localhost) or fail loudly."""
     for candidate_url in _candidate_urls(normalized_url):
@@ -430,6 +431,7 @@ def _open_target_session(
                 admin_password=admin_password,
                 facts=facts,
                 tokens=tokens,
+                tokens_file=tokens_file,
             )
             return network_client, session
         except httpx.ConnectError:
@@ -614,37 +616,17 @@ def _execute_role_bfla_cell(
     method = cell["method"].upper()
 
     if getattr(session, "injected_tokens", False):
-        if role in ("other", "owner"):
-            actor = session.accounts.get(role)
-            if actor is None or actor.user_id is None:
-                return (
-                    {
-                        "status": None,
-                        "body": "",
-                        "unknown_reason": f"no user_id available for injected '{role}' token",
-                    },
-                    False,
-                    "",
-                    "",
-                )
-            user_or_token = actor
-            target_id = actor.user_id
-        else:
-            user_or_token = session.accounts.get("admin") if role == "admin" else None
-            target_acc = session.accounts.get("other") or session.accounts.get("owner")
-            if target_acc is None or target_acc.user_id is None:
-                return (
-                    {
-                        "status": None,
-                        "body": "",
-                        "unknown_reason": "no target user_id available for role check with --tokens",
-                    },
-                    False,
-                    "",
-                    "",
-                )
-            target_id = target_acc.user_id
-    elif role in ("other", "owner"):
+        return (
+            {
+                "status": None,
+                "body": "",
+                "unknown_reason": "skipped with --tokens: would change your real account's role",
+            },
+            False,
+            "",
+            "",
+        )
+    if role in ("other", "owner"):
         actor = _create_isolated_user(active_client, session, role)
         if actor is None:
             return _no_throwaway_user(), False, "", ""
@@ -956,6 +938,7 @@ def run_engine(
     admin_email: str | None = None,
     admin_password: str | None = None,
     tokens: dict[str, str] | Iterable[str] | str | None = None,
+    tokens_file: str | os.PathLike[str] | None = None,
     facts_file: str | None = None,
     facts: dict[str, Any] | None = None,
     matrix_file: str | None = None,
@@ -1000,6 +983,7 @@ def run_engine(
                 admin_password=admin_password,
                 facts=loaded_facts,
                 tokens=tokens,
+                tokens_file=tokens_file,
             )
             active_client = owned_client
         else:
@@ -1009,6 +993,7 @@ def run_engine(
                 admin_password=admin_password,
                 facts=loaded_facts,
                 tokens=tokens,
+                tokens_file=tokens_file,
             )
 
         output_dir = os.path.dirname(output_file)
@@ -1039,6 +1024,11 @@ def run_engine(
             obj_name = str(cell.get("object") or "")
             if not session.has_role(cell["role"]):
                 return unknown_result(cell, missing_role_reason(cell["role"]))
+            if getattr(session, "injected_tokens", False) and _is_role_bfla_cell(cell):
+                return unknown_result(
+                    cell,
+                    "skipped with --tokens: would change your real account's role",
+                )
             if (
                 "{" in str(cell.get("route", ""))
                 and not _is_role_bfla_cell(cell)
