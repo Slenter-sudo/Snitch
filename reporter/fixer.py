@@ -13,6 +13,8 @@ from typing import Any
 
 from openai import OpenAI
 
+import inference.agent as llm_agent  # shares the 429 waiting with inference
+
 DEFAULT_FIX_MODEL = "gpt-4o"
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _ENV_PATH = os.path.join(_REPO_ROOT, ".env")
@@ -396,19 +398,26 @@ def _request_llm_fix(
         },
     }
 
-    try:
-        response = client.chat.completions.create(
-            model=model,
-            temperature=0,
-            store=False,
-            response_format={"type": "json_object"},
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
-            ],
-        )
-    except Exception as exc:
-        raise FixError(f"Fix LLM request failed: {exc}") from exc
+    for waits_left in range(llm_agent.RATE_LIMIT_RETRIES, -1, -1):
+        try:
+            response = client.chat.completions.create(
+                model=model,
+                temperature=0,
+                store=False,
+                response_format={"type": "json_object"},
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+                ],
+            )
+            break
+        except Exception as exc:
+            # "429 too many requests": wait as long as the provider asks, then try again.
+            wait = llm_agent.rate_limit_wait(exc)
+            if wait is None or waits_left == 0:
+                raise FixError(f"Fix LLM request failed: {exc}") from exc
+            print(f"Fix LLM rate limit: waiting {wait:.1f}s, as the provider asks.", file=sys.stderr)
+            llm_agent._sleep(wait)
 
     choices = getattr(response, "choices", None) or []
     if not choices or not getattr(choices[0], "message", None):

@@ -44,6 +44,7 @@ IGNORED_REPO_DIRS = {
     "viewer",
     "contracts",
     "demo",
+    "demo_apps",  # second demo apps: scan them with --repo demo_apps/<name>
     "output",
     "node_modules",
 }

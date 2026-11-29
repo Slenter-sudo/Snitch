@@ -531,6 +531,6 @@ def test_require_llm_names_the_object_that_failed(tmp_path, monkeypatch):
     ("Error code: 401 - bad key", None),
 ])
 def test_rate_limit_wait_reads_what_the_provider_asks(text, wait):
-    from inference.agent import _rate_limit_wait
+    from inference.agent import rate_limit_wait
 
-    assert _rate_limit_wait(RuntimeError(text)) == (pytest.approx(wait) if wait else None)
+    assert rate_limit_wait(RuntimeError(text)) == (pytest.approx(wait) if wait else None)
