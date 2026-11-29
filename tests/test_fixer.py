@@ -342,3 +342,53 @@ def test_run_engine_populates_poc_fix_for_red_cells_only(
 
     saved = json.loads(results_file.read_text(encoding="utf-8"))
     assert saved == results
+
+
+def test_openai_clients_are_configured_with_timeout_20_and_zero_max_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from inference import agent as inference_agent
+
+    _clear_llm_env(monkeypatch)
+    monkeypatch.setattr(inference_agent, "_read_dotenv", lambda *a, **k: {})
+    monkeypatch.setenv("SNITCH_LLM_API_KEY", "test-key")
+    monkeypatch.setenv("SNITCH_LLM_BASE_URL", "https://api.groq.com/openai/v1")
+    monkeypatch.setenv("SNITCH_LLM_MODEL", "openai/gpt-oss-120b")
+
+    recorded_kwargs: list[dict] = []
+
+    class _StubOpenAI:
+        def __init__(self, **kwargs):
+            recorded_kwargs.append(kwargs)
+            self.chat = SimpleNamespace(
+                completions=_FakeCompletions(
+                    json.dumps({"fix": "Check invoice.owner_id != user.id -> 403"})
+                )
+            )
+
+    monkeypatch.setattr(fixer_mod, "OpenAI", _StubOpenAI)
+    facts = extract_from_repo(str(ROOT), output_file=str(tmp_path / "facts.json"))
+    fix = suggest_fix(_demo_bola_breach(), facts=facts, repo_path=ROOT)
+    assert fix == "Check invoice.owner_id != user.id -> 403"
+    assert len(recorded_kwargs) == 1
+    assert recorded_kwargs[0]["timeout"] == 20
+    assert recorded_kwargs[0]["max_retries"] == 0
+    assert recorded_kwargs[0]["base_url"] == "https://api.groq.com/openai/v1"
+
+    recorded_kwargs.clear()
+    baseline_cells = infer_intended_matrix_heuristic(facts)
+
+    class _InferenceStubOpenAI:
+        def __init__(self, **kwargs):
+            recorded_kwargs.append(kwargs)
+            self.chat = SimpleNamespace(
+                completions=_FakeCompletions(json.dumps({"cells": baseline_cells}))
+            )
+
+    monkeypatch.setattr(inference_agent, "OpenAI", _InferenceStubOpenAI)
+    cells = inference_agent.infer_intended_matrix(facts, output_file=None)
+    assert len(cells) == 20
+    assert len(recorded_kwargs) == 1
+    assert recorded_kwargs[0]["timeout"] == 20
+    assert recorded_kwargs[0]["max_retries"] == 0
+    assert recorded_kwargs[0]["base_url"] == "https://api.groq.com/openai/v1"

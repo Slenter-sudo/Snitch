@@ -502,7 +502,11 @@ def _resolve_llm_config(
     resolved_base_url = base_url or _lookup_setting(
         "SNITCH_FIX_BASE_URL", "SNITCH_LLM_BASE_URL", "OPENAI_BASE_URL", dotenv=dotenv
     )
-    sdk_kwargs: dict[str, Any] = {"api_key": resolved_key}
+    sdk_kwargs: dict[str, Any] = {
+        "api_key": resolved_key,
+        "timeout": 20,
+        "max_retries": 0,
+    }
     if resolved_base_url:
         sdk_kwargs["base_url"] = resolved_base_url
     return OpenAI(**sdk_kwargs), resolved_model, True
