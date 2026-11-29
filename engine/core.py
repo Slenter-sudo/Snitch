@@ -32,10 +32,10 @@ from reporter.poc import build_repro
 from provisioner.core import (
     PlantedObject,
     ProvisionError,
-    fix_types_from_422,
     fresh_user,
     new_marker,
     provision,
+    send_fixing_types,
     write_seed_json,
 )
 
@@ -801,13 +801,15 @@ def _plant_extra_object(
         return None
 
     try:
-        resp = active_client.post(
-            _resolve_path(create_route),
-            json=payload,
-            headers=owner_account.headers,
+        resp, payload = send_fixing_types(
+            lambda body: active_client.post(
+                _resolve_path(create_route),
+                json=body,
+                headers=owner_account.headers,
+            ),
+            lambda reply: (reply.status_code, reply.text),
+            payload,
         )
-        if resp.status_code == 422 and (fixed := fix_types_from_422(payload, resp.text)):
-            resp = active_client.post(_resolve_path(create_route), json=fixed, headers=owner_account.headers)
     except httpx.HTTPError:
         return None
     if resp.status_code not in (200, 201) or secret not in resp.text:
@@ -818,6 +820,10 @@ def _plant_extra_object(
     except (ValueError, KeyError, TypeError):
         return None
     return PlantedObject(object=obj_name, id=obj_id, owner_role="owner", secret=secret)
+
+
+def _status_and_body(reply: dict[str, Any]) -> tuple[int | None, str]:
+    return reply["status"], str(reply["body"])
 
 
 def _execute_cell(
@@ -860,18 +866,20 @@ def _execute_cell(
     if not has_path_params:
         payload = _build_write_payload(cell, facts=facts)
         resolved_path = _resolve_path(cell["route"])
-        resp = send(
-            token=user_or_token,
-            method=method,
-            path=cell["route"],
-            base_url=normalized_url,
-            client=active_client,
-            json=payload,
+        # If the app answers 422 "wrong type" for our guessed body, fix those fields and resend.
+        resp, payload = send_fixing_types(
+            lambda body: send(
+                token=user_or_token,
+                method=method,
+                path=cell["route"],
+                base_url=normalized_url,
+                client=active_client,
+                json=body,
+            ),
+            _status_and_body,
+            payload,
+            amount=1,
         )
-        if resp["status"] == 422 and (fixed := fix_types_from_422(payload, str(resp["body"]), 1)):
-            payload = fixed  # the app named the fields that need numbers: send once more
-            resp = send(token=user_or_token, method=method, path=cell["route"],
-                        base_url=normalized_url, client=active_client, json=payload)
         object_changed: bool | None = (
             None if (is_write_method(method) and resp["status"] in (200, 201, 204)) else False
         )
@@ -893,19 +901,21 @@ def _execute_cell(
     write_payload = (
         _build_write_payload(cell, facts=facts) if method in ("PUT", "PATCH") else None
     )
-    resp = send(
-        token=user_or_token,
-        method=method,
-        path=cell["route"],
-        object_id=target_obj,
-        base_url=normalized_url,
-        client=active_client,
-        json=write_payload,
+    # If the app answers 422 "wrong type" for our guessed body, fix those fields and resend.
+    resp, write_payload = send_fixing_types(
+        lambda body: send(
+            token=user_or_token,
+            method=method,
+            path=cell["route"],
+            object_id=target_obj,
+            base_url=normalized_url,
+            client=active_client,
+            json=body,
+        ),
+        _status_and_body,
+        write_payload,
+        amount=1,
     )
-    if resp["status"] == 422 and (fixed := fix_types_from_422(write_payload, str(resp["body"]), 1)):
-        write_payload = fixed  # the app named the fields that need numbers: send once more
-        resp = send(token=user_or_token, method=method, path=cell["route"], object_id=target_obj,
-                    base_url=normalized_url, client=active_client, json=write_payload)
     object_changed = False
     if is_write_method(method) and resp["status"] in (200, 201, 204):
         if method == "DELETE":
