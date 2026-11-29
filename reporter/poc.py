@@ -13,6 +13,10 @@ the judge account is new and only exists in the scanned app.
 A red cell gets a script only when a brand-new user can repeat it, which is true for the
 "other" and "anon" roles and for role changes (a user making itself admin). For other
 roles (for example a leak that needs the admin login) the script is left out.
+
+With --tokens the app may have no sign-up route, so the script does not sign up anyone:
+it asks you to paste the userB token you gave Snitch, and role changes get no script
+(Snitch skips them in that mode, so it never changes your real account).
 """
 
 from __future__ import annotations
@@ -27,6 +31,8 @@ from provisioner.core import TOKEN_KEYS
 SIGNUP_ROUTE = "/signup"
 LOGIN_ROUTE = "/login"
 JUDGE_PASSWORD = "judge-demo-pass"  # only for the throw-away judge account in the scanned app
+
+OWN_TOKEN_HINT = "<your userB token>"
 
 _MARKER = re.compile(r"MARKER-[A-Za-z0-9]+")
 _CURL = re.compile(
@@ -65,8 +71,11 @@ def expected_text(result: dict[str, Any], body: dict[str, Any] | None) -> str:
     return "the app answers with HTTP 200 instead of 401 or 403"
 
 
-def build_repro(result: dict[str, Any], base_url: str) -> dict[str, str] | None:
-    """{"bash": "...", "powershell": "..."} for a red cell, or None if a new user cannot repeat it."""
+def build_repro(result: dict[str, Any], base_url: str, own_tokens: bool = False) -> dict[str, str] | None:
+    """{"bash": "...", "powershell": "..."} for a red cell, or None if it cannot be repeated.
+
+    own_tokens: the scan ran with --tokens, so use the person's own userB token, no sign-up.
+    """
     if not result.get("breach"):
         return None
     parsed = parse_curl(str(result.get("poc", {}).get("curl", "")), base_url)
@@ -81,21 +90,31 @@ def build_repro(result: dict[str, Any], base_url: str) -> dict[str, str] | None:
         needs_user = True
     else:
         return None  # e.g. needs the admin login: a brand-new user cannot show it
+    if own_tokens and role_change:
+        return None  # never changes a real account's role
 
     expect = expected_text(result, body)
     # "localhost" can mean IPv6 (::1) on Windows, which an app bound to 127.0.0.1 never answers.
     shown_base = base_url.replace("://localhost", "://127.0.0.1", 1)
     return {
-        "bash": _bash(shown_base, method, path, body, needs_user, role_change, result, expect),
-        "powershell": _powershell(shown_base, method, path, body, needs_user, role_change, result, expect),
+        "bash": _bash(shown_base, method, path, body, needs_user, role_change, result, expect, own_tokens),
+        "powershell": _powershell(
+            shown_base, method, path, body, needs_user, role_change, result, expect, own_tokens
+        ),
     }
 
 
 # --- bash (macOS / Linux) ----------------------------------------------------------------
-def _bash(base, method, path, body, needs_user, role_change, result, expect) -> str:
+def _bash(base, method, path, body, needs_user, role_change, result, expect, own_tokens=False) -> str:
     token_expr = " or ".join(f'd.get("{k}")' for k in TOKEN_KEYS)
     lines = [f"BASE={shlex.quote(base)}"]
-    if needs_user:
+    if needs_user and own_tokens:
+        lines += [
+            f"TOKEN={shlex.quote(OWN_TOKEN_HINT)}  # paste the userB token you gave Snitch",
+            "",
+            "# Send the request Snitch flagged, as userB",
+        ]
+    elif needs_user:
         lines += [
             'EMAIL="judge-$(date +%s)-$RANDOM@snitch.test"  # new every time, so you can run it again',
             f"LOGIN=\"{{\\\"email\\\":\\\"$EMAIL\\\",\\\"password\\\":\\\"{JUDGE_PASSWORD}\\\"}}\"",
@@ -129,10 +148,16 @@ def _ps_quote(text: str) -> str:
     return "'" + text.replace("'", "''") + "'"
 
 
-def _powershell(base, method, path, body, needs_user, role_change, result, expect) -> str:
+def _powershell(base, method, path, body, needs_user, role_change, result, expect, own_tokens=False) -> str:
     verb = method.capitalize()
     lines = [f"$Base = {_ps_quote(base)}"]
-    if needs_user:
+    if needs_user and own_tokens:
+        lines += [
+            f"$Token = {_ps_quote(OWN_TOKEN_HINT)}  # paste the userB token you gave Snitch",
+            "",
+            "# Send the request Snitch flagged, as userB",
+        ]
+    elif needs_user:
         checks = [f"($Reply.{k}) {{ $Reply.{k} }}" for k in TOKEN_KEYS]
         token_expr = "if " + " elseif ".join(checks) + " else { '' }"
         lines += [

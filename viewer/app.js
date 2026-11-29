@@ -320,10 +320,15 @@ function preferredOs() {
   return /Win/i.test(navigator.userAgent) ? "powershell" : "bash";
 }
 
+// With --tokens the scripts use the person's own token instead of signing up a new user.
+function usesOwnToken(repro) {
+  return Object.values(repro).some((script) => String(script).includes("<your userB token>"));
+}
+
 function runItYourself(repro) {
   const title = el("h3", { text: "Run it yourself" });
   if (!repro || typeof repro !== "object" || !repro.bash) {
-    return [title, el("p", { class: "hint", text: "No ready-made commands for this cell: a brand-new user cannot repeat it (for example, it needs the admin login)." })];
+    return [title, el("p", { class: "hint", text: "No ready-made commands for this cell: it needs the admin login, or (with --tokens) it would change your real account's role." })];
   }
   const os = { bash: "macOS / Linux (Terminal)", powershell: "Windows (PowerShell)" };
   const holder = el("div");
@@ -345,7 +350,9 @@ function runItYourself(repro) {
 
   return [
     title,
-    el("p", { class: "hint", text: "Keep the scanned app running, open a new terminal, paste these lines and press Enter. They create a brand-new user and send the same request, so you see the leak yourself." }),
+    el("p", { class: "hint", text: usesOwnToken(repro)
+      ? "Keep the scanned app running, open a new terminal, put the userB token you gave Snitch in place of <your userB token>, paste these lines and press Enter. They send the same request, so you see the leak yourself."
+      : "Keep the scanned app running, open a new terminal, paste these lines and press Enter. They create a brand-new user and send the same request, so you see the leak yourself." }),
     tabs,
     holder,
   ];

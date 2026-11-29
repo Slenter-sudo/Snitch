@@ -1013,7 +1013,9 @@ def run_engine(
 
         def run_one_cell(cell: dict[str, Any]) -> dict[str, Any]:
             result = with_unknown_reason(cell, test_one_cell(cell))
-            repro = build_repro(result, normalized_url)
+            repro = build_repro(
+                result, normalized_url, own_tokens=getattr(session, "injected_tokens", False)
+            )
             if repro is not None:
                 result["poc"]["repro"] = repro  # commands a judge can run to see the leak
             return result

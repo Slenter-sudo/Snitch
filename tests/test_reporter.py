@@ -151,3 +151,47 @@ def test_planted_object_survives_the_scan(tmp_path, monkeypatch, use_matrix):
     leak = next(r for r in results if r["breach"] and r["route"] == "/invoices/{id}")
     _, path, _ = parse_curl(leak["poc"]["curl"], BASE)
     assert int(path.rsplit("/", 1)[1]) in INVOICES  # the planted invoice is still there
+
+
+# --- --tokens mode: the app may have no /signup, so use the person's own userB token ------
+
+
+def test_own_tokens_mode_never_signs_up_and_skips_role_changes():
+    repro = build_repro(red(response='{"note":"MARKER-abc123"}'), BASE, own_tokens=True)
+    for script in repro.values():
+        assert "signup" not in script and "login" not in script
+        assert "<your userB token>" in script and "MARKER-abc123" in script
+    role_change = red("PUT", "/users/{user_id}/role", "owner", action="update_role",
+                      curl=_build_curl_cmd(BASE, "/users/9/role", "PUT", "owner", has_auth=True,
+                                           json_body={"role": "admin"}))
+    assert build_repro(role_change, BASE, own_tokens=True) is None
+
+
+@pytest.mark.skipif(not (shutil.which("bash") and shutil.which("curl")) or os.name == "nt",
+                    reason="needs bash and curl (macOS / Linux)")
+def test_own_tokens_commands_show_the_leak_with_the_pasted_token(demo_app, tmp_path):
+    import httpx
+
+    base = f"http://127.0.0.1:{demo_app}"
+    tokens = {}
+    for name in ("alice", "bob"):
+        login = {"email": f"{name}@real.test", "password": "pw-123456"}
+        httpx.post(f"{base}/signup", json=login)
+        reply = httpx.post(f"{base}/login", json=login).json()
+        tokens[name] = reply.get("access_token") or reply.get("token")
+
+    facts = extract_from_repo(ROOT, output_file=str(tmp_path / "facts.json"))
+    results = run_engine(
+        output_file=str(tmp_path / "results.json"),
+        base_url=base,
+        facts=facts,
+        intended_matrix=infer_intended_matrix_heuristic(facts),
+        tokens={"userA": tokens["alice"], "userB": tokens["bob"]},
+    )
+    reds = [r for r in results if r["breach"]]
+    assert reds and all("repro" in r["poc"] for r in reds)
+    for r in reds:
+        script = r["poc"]["repro"]["bash"].replace("<your userB token>", tokens["bob"])
+        out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30).stdout
+        marker = next(w for w in r["poc"]["response"].replace('"', " ").split() if w.startswith("MARKER-"))
+        assert marker in out, out
