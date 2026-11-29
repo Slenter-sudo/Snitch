@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import time
 from typing import Any
 
 from openai import OpenAI
@@ -590,6 +591,28 @@ def _backfill_missing_cells(
     return validate_intended_matrix(list(known.values()) + filled, facts=facts)
 
 
+RATE_LIMIT_RETRIES = 3  # how many times to wait and try again after "429 too many requests"
+MAX_RATE_LIMIT_WAIT = 60.0
+_sleep = time.sleep  # tests replace it, so they never really wait
+_TRY_AGAIN = re.compile(r"try again in\s+(?:(\d+)m)?\s*([\d.]+)\s*(ms|s)?", re.IGNORECASE)
+
+
+def _rate_limit_wait(exc: Exception) -> float | None:
+    """Seconds to wait if exc is a 429 rate-limit error (as the provider asks), else None.
+
+    Groq writes e.g. "Please try again in 3.6s" or "in 1m2.5s"; otherwise wait 10 s.
+    """
+    status = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+    if status != 429 and "429" not in str(exc)[:20]:
+        return None
+    match = _TRY_AGAIN.search(str(exc))
+    if not match:
+        return 10.0
+    minutes, amount, unit = match.groups()
+    seconds = float(amount) / (1000 if unit == "ms" else 1) + 60 * int(minutes or 0)
+    return min(seconds + 0.5, MAX_RATE_LIMIT_WAIT)
+
+
 def _request_llm_raw_cells(
     *,
     client: Any,
@@ -598,19 +621,25 @@ def _request_llm_raw_cells(
     user_payload: dict[str, Any],
 ) -> Any:
     """Send a single strict-JSON request to the LLM client and extract raw cell objects."""
-    try:
-        response = client.chat.completions.create(
-            model=model,
-            temperature=0,
-            store=False,
-            response_format={"type": "json_object"},
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
-            ],
-        )
-    except Exception as exc:
-        raise InferenceError(f"LLM request failed: {exc}") from exc
+    for waits_left in range(RATE_LIMIT_RETRIES, -1, -1):
+        try:
+            response = client.chat.completions.create(
+                model=model,
+                temperature=0,
+                store=False,
+                response_format={"type": "json_object"},
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+                ],
+            )
+            break
+        except Exception as exc:
+            wait = _rate_limit_wait(exc)
+            if wait is None or waits_left == 0:
+                raise InferenceError(f"LLM request failed: {exc}") from exc
+            print(f"LLM rate limit: waiting {wait:.0f}s, as the provider asks.")
+            _sleep(wait)
 
     choices = getattr(response, "choices", None) or []
     if not choices or not getattr(choices[0], "message", None):
@@ -638,9 +667,18 @@ def _call_llm_for_matrix(
     client: Any,
     model: str,
     require_llm: bool = False,
-    max_attempts: int = 2,
+    max_attempts: int = 3,
 ) -> tuple[list[dict[str, Any]], str]:
-    """Send facts.json to a low-cost LLM and return (cells, source_label) with retry/fallback."""
+    """Ask the LLM for the intended matrix, one small request per object.
+
+    One request for the whole app means one long JSON answer, and on bigger apps the
+    model tends to drop a cell, which fails the whole answer. Per object, each answer is
+    short; if one object fails, only that object is asked again (up to max_attempts).
+
+    require_llm=True: any object the LLM cannot answer raises InferenceError.
+    Otherwise missing cells are filled with the built-in rules, and an object the LLM
+    cannot answer at all gets the rules, both marked "[heuristic fallback]".
+    """
     expected_rows = _expected_object_routes(facts)
     if not expected_rows:
         raise InferenceError("No object-scoped routes found in facts.json.")
@@ -665,48 +703,84 @@ def _call_llm_for_matrix(
         "for GET as other on authored content models (author_id/creator_id/created_by) where reading might be public, "
         "or when static facts do not confirm whether admin may mutate or delete a user-owned resource without an explicit admin guard, while still setting intended to ALLOW or DENY so the cell is tested."
     )
-    user_payload = {
-        "roles": list(ROLES),
-        "models": facts.get("models", []),
-        "rows": expected_rows,
-    }
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for row in expected_rows:
+        groups.setdefault(str(row["object"]), []).append(row)
 
+    all_cells: list[dict[str, Any]] = []
+    filled_by_rules: list[str] = []  # objects whose cells came (partly) from the rules
+    for obj_name, rows in groups.items():
+        group_facts = {
+            **facts,
+            "routes": [r for r in facts.get("routes", []) if isinstance(r, dict) and r.get("object") == obj_name],
+        }
+        user_payload = {"roles": list(ROLES), "models": facts.get("models", []), "rows": rows}
+        cells, used_rules = _ask_llm_for_group(
+            group_facts,
+            obj_name=obj_name,
+            rows=rows,
+            client=client,
+            model=model,
+            system_prompt=system_prompt,
+            user_payload=user_payload,
+            require_llm=require_llm,
+            max_attempts=max_attempts,
+        )
+        all_cells += cells
+        if used_rules:
+            filled_by_rules.append(obj_name)
+
+    validated = validate_intended_matrix(all_cells, facts=facts)
+    if len(filled_by_rules) == len(groups):
+        return validated, "Inference: heuristic fallback"
+    if filled_by_rules:
+        return validated, f"Inference: LLM ({model}) with heuristic fallback for missing cells"
+    return validated, f"Inference: LLM ({model})"
+
+
+def _ask_llm_for_group(
+    group_facts: dict[str, Any],
+    *,
+    obj_name: str,
+    rows: list[dict[str, Any]],
+    client: Any,
+    model: str,
+    system_prompt: str,
+    user_payload: dict[str, Any],
+    require_llm: bool,
+    max_attempts: int,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Cells for one object: (cells, True if the built-in rules had to fill anything in)."""
+    wanted = {(str(r["object"]), str(r["action"])) for r in rows}
     last_error: InferenceError | None = None
-    for attempt in range(1, max_attempts + 1):
+    raw_cells: Any = None
+    for _ in range(max_attempts):
         try:
             raw_cells = _request_llm_raw_cells(
-                client=client,
-                model=model,
-                system_prompt=system_prompt,
-                user_payload=user_payload,
+                client=client, model=model, system_prompt=system_prompt, user_payload=user_payload,
             )
-            try:
-                validated = validate_intended_matrix(raw_cells, facts=facts)
-                return validated, f"Inference: LLM ({model})"
-            except InferenceError as val_exc:
-                last_error = val_exc
-                is_missing = "missing cell" in str(val_exc)
-                if is_missing and not require_llm and attempt == max_attempts:
-                    backfilled = _backfill_missing_cells(
-                        raw_cells,
-                        facts=facts,
-                        expected_rows=expected_rows,
-                    )
-                    if backfilled is not None:
-                        print(f"Warning: {val_exc} Filling missing cells with heuristic fallback.")
-                        return (
-                            backfilled,
-                            f"Inference: LLM ({model}) with heuristic fallback for missing cells",
-                        )
-        except InferenceError as req_exc:
-            last_error = req_exc
+            if isinstance(raw_cells, list):  # keep only this object's cells
+                raw_cells = [
+                    c for c in raw_cells
+                    if isinstance(c, dict) and (str(c.get("object")), str(c.get("action"))) in wanted
+                ]
+            return validate_intended_matrix(raw_cells, facts=group_facts), False
+        except InferenceError as exc:
+            last_error = exc
 
     assert last_error is not None
     if require_llm:
-        raise last_error
-
-    print(f"Warning: {last_error}; falling back to heuristic rules.")
-    return infer_intended_matrix_heuristic(facts), "Inference: heuristic fallback"
+        raise InferenceError(f"{obj_name}: {last_error}") from last_error
+    if "missing cell" in str(last_error) and isinstance(raw_cells, list) and raw_cells:
+        backfilled = _backfill_missing_cells(raw_cells, facts=group_facts, expected_rows=rows)
+        if backfilled is not None:
+            print(f"Warning: {obj_name}: {last_error} Filling missing cells with heuristic fallback.")
+            return backfilled, True
+    print(f"Warning: {obj_name}: {last_error}; falling back to heuristic rules for it.")
+    rules = infer_intended_matrix_heuristic(group_facts)
+    for cell in rules:
+        cell["reason"] = f"{cell['reason']} [heuristic fallback]"
+    return rules, True
 
 
 def infer_intended_matrix(

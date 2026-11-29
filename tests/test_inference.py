@@ -177,7 +177,8 @@ def test_inference_retries_backfills_and_falls_back_gracefully(
     full_cells = infer_intended_matrix_heuristic(facts)
     partial_cells = full_cells[:-1]  # omit 1 cell (User list anon)
 
-    # 1. Retry recovers when the second LLM attempt returns all 20 cells.
+    # The demo has 2 objects (Invoice, User): one request per object, up to 3 tries each.
+    # 1. Invoice is complete in the 1st answer; User misses a cell there, the 2nd answer has it.
     retry_client = _FakeLLMClient([
         json.dumps({"cells": partial_cells}),
         json.dumps({"cells": full_cells}),
@@ -192,7 +193,7 @@ def test_inference_retries_backfills_and_falls_back_gracefully(
     still_partial_client = _FakeLLMClient(json.dumps({"cells": partial_cells}))
     backfilled = infer_intended_matrix(facts, output_file=None, client=still_partial_client)
     out = capsys.readouterr().out
-    assert len(still_partial_client.completions.calls) == 2
+    assert len(still_partial_client.completions.calls) == 4  # Invoice once, User 3 tries
     assert len(backfilled) == 20
     assert "with heuristic fallback for missing cells" in out
     backfilled_cell = next(
@@ -209,7 +210,7 @@ def test_inference_retries_backfills_and_falls_back_gracefully(
     broken_client = _FakeLLMClient("not-json")
     fallback_cells = infer_intended_matrix(facts, output_file=None, client=broken_client)
     out = capsys.readouterr().out
-    assert len(broken_client.completions.calls) == 2
+    assert len(broken_client.completions.calls) == 6  # 2 objects x 3 tries
     assert len(fallback_cells) == 20
     assert "Inference: heuristic fallback" in out
 
@@ -467,3 +468,69 @@ def test_extractor_recognizes_author_id_and_validation_caps_llm_confidence() -> 
     assert other_read["confidence"] == 0.60
     assert other_read["confidence"] < LOW_CONFIDENCE_THRESHOLD
     assert other_read["reason"].startswith(VERIFY_TAG)
+
+
+# --- one request per object, retries per object, waiting on 429 --------------------------
+
+
+class _Groupwise:
+    """A fake LLM that answers for the object it is asked about (and can fail on purpose)."""
+
+    def __init__(self, facts, fail=None):
+        self.cells = infer_intended_matrix_heuristic(facts)
+        self.fail = dict(fail or {})  # object -> list of ways to fail, used up one by one
+        self.asked: list[str] = []
+        self.chat = SimpleNamespace(completions=self)
+
+    def create(self, **kwargs):
+        rows = json.loads(kwargs["messages"][1]["content"])["rows"]
+        obj = rows[0]["object"]
+        assert all(r["object"] == obj for r in rows)  # one object per request
+        self.asked.append(obj)
+        mine = [c for c in self.cells if c["object"] == obj]
+        how = self.fail.get(obj, []).pop(0) if self.fail.get(obj) else None
+        if how == "429":
+            raise RuntimeError("Error code: 429 - Rate limit reached. Please try again in 3.6s.")
+        if how == "drop":
+            mine = mine[:-1]
+        content = "not-json" if how == "garbage" else json.dumps({"cells": mine})
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+
+
+def test_one_request_per_object_and_only_the_failed_object_is_asked_again(tmp_path, monkeypatch):
+    import inference.agent as agent
+
+    waits: list[float] = []
+    monkeypatch.setattr(agent, "_sleep", waits.append)
+    facts = extract_from_repo(str(ROOT), output_file=str(tmp_path / "facts.json"))
+    llm = _Groupwise(facts, fail={"User": ["drop", "429", "garbage"]})
+
+    cells = infer_intended_matrix(facts, output_file=None, client=llm, require_llm=True)
+
+    assert llm.asked.count("Invoice") == 1  # never asked again: its answer was fine
+    assert llm.asked.count("User") == 4  # dropped a cell, 429 (waited), garbage, then fine
+    assert waits == [pytest.approx(4.1)]  # "try again in 3.6s" + a little margin
+    assert len(cells) == 20 and all("heuristic" not in c["reason"] for c in cells)
+
+
+def test_require_llm_names_the_object_that_failed(tmp_path, monkeypatch):
+    import inference.agent as agent
+
+    monkeypatch.setattr(agent, "_sleep", lambda _s: None)
+    facts = extract_from_repo(str(ROOT), output_file=str(tmp_path / "facts.json"))
+    llm = _Groupwise(facts, fail={"User": ["drop"] * 3})
+    with pytest.raises(InferenceError, match="User: .*missing cell"):
+        infer_intended_matrix(facts, output_file=None, client=llm, require_llm=True)
+
+
+@pytest.mark.parametrize("text,wait", [
+    ("Error code: 429 - ... Please try again in 3.6s.", 4.1),
+    ("Error code: 429 - ... Please try again in 1m2.5s.", 60.0),
+    ("Error code: 429 - ... Please try again in 250ms.", 0.75),
+    ("Error code: 429 - rate limited", 10.0),
+    ("Error code: 401 - bad key", None),
+])
+def test_rate_limit_wait_reads_what_the_provider_asks(text, wait):
+    from inference.agent import _rate_limit_wait
+
+    assert _rate_limit_wait(RuntimeError(text)) == (pytest.approx(wait) if wait else None)

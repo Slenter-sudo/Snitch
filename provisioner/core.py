@@ -28,7 +28,7 @@ import secrets
 import sys
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 import httpx
 
@@ -376,6 +376,112 @@ def _build_seed_payload(
     return {"note": secret}
 
 
+_TEXT = "snitch-probe"
+# What to put in a field, by the error type FastAPI / Pydantic gives (v2 names, then v1 names).
+_TYPE_FIXES: dict[str, Any] = {
+    "int_parsing": int, "int_type": int, "int_from_float": int,
+    "float_parsing": float, "float_type": float, "decimal_parsing": float, "decimal_type": float,
+    "bool_parsing": True, "bool_type": True,
+    "list_type": [], "set_type": [], "tuple_type": [], "dict_type": {}, "model_type": {}, "model_attributes_type": {},
+    "string_type": _TEXT, "missing": _TEXT,
+    "type_error.integer": int, "type_error.float": float, "type_error.decimal": float,
+    "type_error.bool": True, "type_error.list": [], "type_error.set": [], "type_error.tuple": [],
+    "type_error.dict": {}, "type_error.str": _TEXT, "value_error.missing": _TEXT,
+    "value_error.number.not_a_float": float,
+}
+_CHOICE_TYPES = {"enum", "literal_error", "type_error.enum", "value_error.const"}
+_MAX_FIX_ROUNDS = 3  # nested fields can need a few answers: {} first, then the field inside
+
+
+def _allowed_choice(error: dict[str, Any]) -> Any:
+    """First allowed value from an enum / Literal error, e.g. ctx.expected "'bug' or 'idea'" -> 'bug'."""
+    ctx = error.get("ctx") or {}
+    for key in ("enum_values", "permitted"):  # Pydantic v1 gives a list
+        if isinstance(ctx.get(key), list) and ctx[key]:
+            return ctx[key][0]
+    quoted = re.findall(r"'([^']*)'", str(ctx.get("expected", "")))
+    if quoted:
+        return quoted[0]
+    numbers = re.findall(r"-?\d+(?:\.\d+)?", str(ctx.get("expected", "")))
+    return json.loads(numbers[0]) if numbers else None
+
+
+def _value_for(error: dict[str, Any], amount: float) -> Any:
+    kind = str(error.get("type"))
+    if kind in _CHOICE_TYPES:
+        return _allowed_choice(error)
+    value = _TYPE_FIXES.get(kind)
+    if value is int:
+        return int(amount)
+    if value is float:
+        return float(amount)
+    if isinstance(value, (list, dict)):
+        return type(value)()  # a fresh empty one
+    return value
+
+
+def fix_types_from_422(body: dict[str, Any] | None, reply: str, amount: float = 100.0) -> dict[str, Any] | None:
+    """Use FastAPI's 422 answer to put the right kind of value in the fields that need it.
+
+    We only know field names, not types, so the planted secret first goes into every
+    field. FastAPI then says what is wrong, e.g. {"loc": ["body", "salary"], "type": "int_parsing"}
+    or {"loc": ["body", "kind"], "type": "enum", "ctx": {"expected": "'bug' or 'idea'"}}.
+    Fields inside fields work too (loc ["body", "address", "zip"]), and missing ones are added.
+    Returns the corrected body, or None if the answer gives nothing to fix.
+    """
+    if body is None:
+        return None
+    try:
+        errors = json.loads(reply).get("detail")
+    except (ValueError, AttributeError):
+        return None
+    if not isinstance(errors, list):
+        return None
+    fixed = json.loads(json.dumps(body))  # a deep copy
+    changed = False
+    for error in errors:
+        if not isinstance(error, dict):
+            continue
+        loc = list(error.get("loc") or [])
+        if len(loc) < 2 or loc[0] != "body" or not all(isinstance(part, str) for part in loc[1:]):
+            continue
+        value = _value_for(error, amount)
+        if value is None:
+            continue
+        holder = fixed
+        for part in loc[1:-1]:  # walk into nested objects, making them if needed
+            if not isinstance(holder.get(part), dict):
+                holder[part] = {}
+            holder = holder[part]
+        if holder.get(loc[-1]) != value:
+            holder[loc[-1]] = value
+            changed = True
+    return fixed if changed else None
+
+
+def send_fixing_types(
+    send_body: Callable[[dict[str, Any] | None], Any],
+    status_and_text: Callable[[Any], tuple[int | None, str]],
+    body: dict[str, Any] | None,
+    amount: float = 100.0,
+) -> tuple[Any, dict[str, Any] | None]:
+    """Send body; while the app answers 422 with fixable fields, fix them and send again.
+
+    Returns (last reply, the body that was sent last). At most _MAX_FIX_ROUNDS resends.
+    """
+    reply = send_body(body)
+    for _ in range(_MAX_FIX_ROUNDS):
+        status, text = status_and_text(reply)
+        if status != 422:
+            break
+        fixed = fix_types_from_422(body, text, amount)
+        if fixed is None:
+            break
+        body = fixed
+        reply = send_body(body)
+    return reply, body
+
+
 # --- planted objects -------------------------------------------------------------
 def plant_object(
     client: httpx.Client,
@@ -399,7 +505,16 @@ def plant_object(
         body = _build_seed_payload(object_name, route, secret, facts=facts_dict, amount=amount)
 
     label = f"creating the planted {object_name.lower()}"
-    response = client.post(route, json=body, headers=owner.headers)
+    if payload is None:
+        # We guessed the body: if the app says some fields have the wrong type, fix and resend.
+        response, body = send_fixing_types(
+            lambda b: client.post(route, json=b, headers=owner.headers),
+            lambda r: (r.status_code, r.text),
+            body,
+            amount,
+        )
+    else:
+        response = client.post(route, json=body, headers=owner.headers)
     if response.status_code not in (200, 201):
         raise _fail(label, response)
     data = _json(response, label)

@@ -523,3 +523,184 @@ def test_tokens_can_be_loaded_from_snitch_tokens_env_and_tokens_file(tmp_path, m
         ["run", "--repo", ".", "--url", ":8000", "--tokens-file", str(kv_file), "--no-live"]
     )
     assert parsed.tokens_file == str(kv_file)
+
+
+def test_planting_fixes_number_fields_from_the_422_answer():
+    """`salary` is not a name Snitch knows is a number; the app's 422 answer tells it."""
+    from fastapi import Depends, FastAPI, Header
+    from fastapi.testclient import TestClient
+    from pydantic import BaseModel
+
+    from provisioner.core import Account, plant_object
+
+    app = FastAPI()
+
+    class EmployeeIn(BaseModel):
+        name: str
+        salary: int
+
+    def me(authorization: str = Header()) -> str:
+        return authorization
+
+    @app.post("/employees")
+    def hire(body: EmployeeIn, _: str = Depends(me)) -> dict:
+        return {"id": 1, "name": body.name, "salary": body.salary}
+
+    facts = {"models": [{"name": "Employee", "fields": ["id", "name", "salary"]}],
+             "routes": [{"route": "/employees", "method": "POST", "object": "Employee"}]}
+    owner = Account(role="owner", email="a@x.test", password="", token="t")
+    with TestClient(app) as client:
+        planted = plant_object(client, owner, object_name="Employee", route="/employees", facts=facts)
+    assert planted.id == 1 and planted.secret.startswith("MARKER-")
+
+
+# --- 422 answers name the fields with the wrong type: fill them with the right kind ------
+
+
+def _detail(*errors):
+    return json.dumps({"detail": list(errors)})
+
+
+@pytest.mark.parametrize("error,expected", [
+    ({"loc": ["body", "f"], "type": "int_parsing"}, 7),
+    ({"loc": ["body", "f"], "type": "float_parsing"}, 7.0),
+    ({"loc": ["body", "f"], "type": "enum", "ctx": {"expected": "'bug' or 'idea'"}}, "bug"),
+    ({"loc": ["body", "f"], "type": "literal_error", "ctx": {"expected": "'low' or 'high'"}}, "low"),
+    ({"loc": ["body", "f"], "type": "literal_error", "ctx": {"expected": "1 or 2"}}, 1),
+    ({"loc": ["body", "f"], "type": "list_type"}, []),
+    ({"loc": ["body", "f"], "type": "dict_type"}, {}),
+    ({"loc": ["body", "f"], "type": "type_error.integer"}, 7),  # Pydantic v1
+    ({"loc": ["body", "f"], "type": "type_error.enum", "ctx": {"enum_values": ["a", "b"]}}, "a"),
+])
+def test_fix_types_from_422_puts_the_right_kind_of_value(error, expected):
+    from provisioner.core import fix_types_from_422
+
+    fixed = fix_types_from_422({"f": "MARKER-x", "note": "MARKER-x"}, _detail(error), amount=7)
+    assert fixed == {"f": expected, "note": "MARKER-x"}
+
+
+def test_fix_types_from_422_handles_nested_and_missing_fields():
+    from provisioner.core import fix_types_from_422
+
+    body = {"address": "MARKER-x"}
+    step1 = fix_types_from_422(body, _detail({"loc": ["body", "address"], "type": "model_type"}))
+    assert step1 == {"address": {}}
+    step2 = fix_types_from_422(step1, _detail({"loc": ["body", "address", "zip"], "type": "missing"},
+                                              {"loc": ["body", "address", "n"], "type": "int_parsing"}))
+    assert step2 == {"address": {"zip": "snitch-probe", "n": 100}}
+    assert body == {"address": "MARKER-x"}  # the original is left as it was
+    assert fix_types_from_422(step2, _detail({"loc": ["query", "q"], "type": "missing"})) is None
+
+
+def test_engine_plants_and_tests_writes_with_typed_fields(tmp_path):
+    """A full scan on an app whose fields are int / enum / Literal / list / dict / nested.
+
+    Snitch only knows the field names. It must still plant the object (the leak needs it)
+    and send valid writes, so the PUT hole is found instead of staying UNKNOWN or SAFE.
+    """
+    import enum
+    import secrets as _secrets
+    from typing import Literal
+
+    from fastapi import Depends, FastAPI, Header, HTTPException
+    from fastapi.testclient import TestClient
+    from pydantic import BaseModel
+
+    from engine.core import run_engine
+    from inference.agent import infer_intended_matrix_heuristic
+
+    app = FastAPI()
+    users: dict[int, dict] = {}
+    tokens: dict[str, int] = {}
+    tickets: dict[int, dict] = {}
+
+    class Kind(str, enum.Enum):
+        bug = "bug"
+        idea = "idea"
+
+    class Address(BaseModel):
+        zip: str
+
+    class Ticket(BaseModel):
+        id: int
+        owner_id: int
+        title: str
+        kind: Kind
+        priority: Literal["low", "high"]
+        tags: list[str]
+        meta: dict
+        hours: int
+        address: Address
+
+    class TicketIn(BaseModel):
+        title: str
+        kind: Kind
+        priority: Literal["low", "high"]
+        tags: list[str]
+        meta: dict
+        hours: int
+        address: Address
+
+    class Login(BaseModel):
+        email: str
+        password: str
+
+    def me(authorization: str = Header(default="")) -> dict:
+        uid = tokens.get(authorization.removeprefix("Bearer "))
+        if uid is None:
+            raise HTTPException(401)
+        return users[uid]
+
+    @app.post("/signup")
+    def signup(body: Login) -> dict:
+        uid = len(users) + 1
+        users[uid] = {"id": uid, "email": body.email, "role": "user"}
+        return users[uid]
+
+    @app.post("/login")
+    def login(body: Login) -> dict:
+        uid = next(u["id"] for u in users.values() if u["email"] == body.email)
+        token = _secrets.token_hex(8)
+        tokens[token] = uid
+        return {"token": token}
+
+    @app.post("/tickets")
+    def create(body: TicketIn, user: dict = Depends(me)) -> Ticket:
+        ticket = Ticket(id=len(tickets) + 1, owner_id=user["id"], **body.model_dump())
+        tickets[ticket.id] = ticket.model_dump()
+        return ticket
+
+    @app.get("/tickets/{id}")
+    def read(id: int, user: dict = Depends(me)) -> dict:
+        if tickets[id]["owner_id"] != user["id"]:
+            raise HTTPException(403)
+        return tickets[id]
+
+    @app.put("/tickets/{id}")
+    def update(id: int, body: TicketIn, user: dict = Depends(me)) -> dict:
+        tickets[id].update(body.model_dump())  # hole: no owner check
+        return tickets[id]
+
+    fields = ["id", "owner_id", "title", "kind", "priority", "tags", "meta", "hours", "address"]
+    route = {"object": "Ticket", "requires_auth": True, "guards": ["me"], "ownership_field": "owner_id"}
+    facts = {
+        "models": [{"name": "Ticket", "fields": fields, "ownership_field": "owner_id"}],
+        "routes": [
+            {"route": "/signup", "method": "POST", "path_params": [], "requires_auth": False, "guards": []},
+            {"route": "/login", "method": "POST", "path_params": [], "requires_auth": False, "guards": []},
+            {**route, "route": "/tickets", "method": "POST", "path_params": []},
+            {**route, "route": "/tickets/{id}", "method": "GET", "path_params": ["id"]},
+            {**route, "route": "/tickets/{id}", "method": "PUT", "path_params": ["id"]},
+        ],
+    }
+    with TestClient(app) as client:
+        results = run_engine(output_file=str(tmp_path / "results.json"), client=client, facts=facts,
+                             intended_matrix=infer_intended_matrix_heuristic(facts))
+    by_cell = {(r["method"], r["route"], r["role"]): r for r in results}
+    assert by_cell[("GET", "/tickets/{id}", "other")]["status"] == "SAFE"  # planted; the read check works
+    assert by_cell[("POST", "/tickets", "owner")]["status"] == "SAFE"  # the create went through
+    # The hole: the other user's PUT reaches the app (HTTP 200, not 422). The engine does not
+    # yet read the object back after a PUT, so it says UNKNOWN, not BREACH (as before this change).
+    put = by_cell[("PUT", "/tickets/{id}", "other")]
+    assert put["status"] == "UNKNOWN" and "HTTP 200" in put["unknown_reason"]
+    assert tickets[1]["kind"] == "bug" and tickets[1]["hours"] == 1  # the planted ticket was really changed
