@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import sys
 import uuid
@@ -45,6 +46,15 @@ _ID_OR_OWNER_FIELDS = {
 }
 _NUMERIC_FIELD_HINTS = ("amount", "price", "count", "total")
 _AUTH_ROUTES = {"/signup", "/login"}
+_TOKEN_ROLE_ALIASES = {
+    "usera": "owner",
+    "user_a": "owner",
+    "owner": "owner",
+    "userb": "other",
+    "user_b": "other",
+    "other": "other",
+    "admin": "admin",
+}
 
 
 class ProvisionError(RuntimeError):
@@ -78,6 +88,7 @@ class Session:
     accounts: dict[str, Account] = field(default_factory=dict)
     objects: dict[str, PlantedObject] = field(default_factory=dict)  # the owner's object, per type
     seeds: list[PlantedObject] = field(default_factory=list)  # one planted object per user
+    injected_tokens: bool = False
 
     @property
     def tokens(self) -> dict[str, str]:
@@ -142,6 +153,55 @@ def login(client: httpx.Client, email: str, password: str, role: str) -> Account
     if token is None:
         raise ProvisionError(f"login as {role}: no token in reply")
     return Account(role=role, email=email, password=password, token=token)
+
+
+def _strip_bearer_prefix(token: str) -> str:
+    cleaned = token.strip()
+    if cleaned.lower().startswith("bearer "):
+        cleaned = cleaned[7:].strip()
+    return cleaned
+
+
+def parse_tokens(raw_tokens: dict[str, str] | Iterable[str] | str) -> dict[str, str]:
+    """Parse injected role tokens from CLI pairs (e.g. userA=xxx userB=yyy) or a dict."""
+    parsed: dict[str, str] = {}
+
+    if isinstance(raw_tokens, dict):
+        items = list(raw_tokens.items())
+    else:
+        raw_parts = (
+            re.split(r"[\s,]+", raw_tokens.strip())
+            if isinstance(raw_tokens, str)
+            else [part for item in raw_tokens for part in str(item).split(",")]
+        )
+        items = []
+        for entry in raw_parts:
+            text = entry.strip()
+            if not text:
+                continue
+            if "=" not in text:
+                raise ProvisionError(
+                    f"invalid token entry {text!r}: expected ROLE=TOKEN (e.g. userA=xxx userB=yyy)"
+                )
+            raw_role, raw_val = text.split("=", 1)
+            items.append((raw_role, raw_val))
+
+    for raw_role, raw_val in items:
+        role_key = _TOKEN_ROLE_ALIASES.get(str(raw_role).strip().lower())
+        if role_key is None:
+            raise ProvisionError(
+                f"unknown token role {raw_role!r}: expected userA/owner, userB/other, or admin"
+            )
+        token_val = _strip_bearer_prefix(str(raw_val))
+        if not token_val:
+            raise ProvisionError(f"empty token for role {raw_role!r}")
+        parsed[role_key] = token_val
+
+    if "owner" not in parsed or "other" not in parsed:
+        raise ProvisionError(
+            "provide both userA (owner) and userB (other) tokens, e.g. --tokens userA=xxx userB=yyy"
+        )
+    return parsed
 
 
 def signup_and_login(client: httpx.Client, role: str, run_id: str, label: str | None = None) -> Account:
@@ -301,6 +361,15 @@ def plant_object(
         object_id = int(data["id"])
     except (KeyError, TypeError, ValueError) as exc:
         raise ProvisionError(f"{label}: reply has no usable 'id'") from exc
+    if owner.user_id is None and isinstance(data, dict):
+        for field_name in ("owner_id", "user_id", "author_id", "creator_id", "created_by"):
+            raw_uid = data.get(field_name)
+            if raw_uid is not None:
+                try:
+                    owner.user_id = int(raw_uid)
+                    break
+                except (TypeError, ValueError):
+                    pass
     return PlantedObject(object=object_name, id=object_id, owner_role=owner.role, secret=secret)
 
 
@@ -316,21 +385,47 @@ def provision(
     admin_password: str | None = None,
     run_id: str | None = None,
     facts: dict[str, Any] | str | os.PathLike[str] | None = None,
+    tokens: dict[str, str] | Iterable[str] | str | None = None,
 ) -> Session:
-    """Create userA ("owner") and userB ("other"), optionally log in the admin,
-    and plant one object per user per creatable resource in `facts` (default: Invoice).
+    """Create userA ("owner") and userB ("other") (or use injected `tokens` skipping signup/login),
+    optionally log in the admin, and plant one object per user per creatable resource in `facts`.
 
-    Every run uses new e-mail addresses, so scanning the same app twice never hits
-    "email already registered".
+    Every auto-provisioned run uses new e-mail addresses, so scanning the same app twice
+    never hits "email already registered".
     """
     if bool(admin_email) != bool(admin_password):
         raise ProvisionError("give both admin_email and admin_password, or neither")
 
-    session = Session(run_id=run_id or new_run_id())
-    session.accounts["owner"] = signup_and_login(client, "owner", session.run_id, label="userA")
-    session.accounts["other"] = signup_and_login(client, "other", session.run_id, label="userB")
-    if admin_email and admin_password:
-        session.accounts["admin"] = login(client, admin_email, admin_password, "admin")
+    if tokens is not None:
+        parsed_tokens = parse_tokens(tokens)
+        session = Session(run_id=run_id or new_run_id(), injected_tokens=True)
+        session.accounts["owner"] = Account(
+            role="owner",
+            email=f"injected-owner-{session.run_id}@{EMAIL_DOMAIN}",
+            password="",
+            token=parsed_tokens["owner"],
+        )
+        session.accounts["other"] = Account(
+            role="other",
+            email=f"injected-other-{session.run_id}@{EMAIL_DOMAIN}",
+            password="",
+            token=parsed_tokens["other"],
+        )
+        if "admin" in parsed_tokens:
+            session.accounts["admin"] = Account(
+                role="admin",
+                email=f"injected-admin-{session.run_id}@{EMAIL_DOMAIN}",
+                password="",
+                token=parsed_tokens["admin"],
+            )
+        elif admin_email and admin_password:
+            session.accounts["admin"] = login(client, admin_email, admin_password, "admin")
+    else:
+        session = Session(run_id=run_id or new_run_id())
+        session.accounts["owner"] = signup_and_login(client, "owner", session.run_id, label="userA")
+        session.accounts["other"] = signup_and_login(client, "other", session.run_id, label="userB")
+        if admin_email and admin_password:
+            session.accounts["admin"] = login(client, admin_email, admin_password, "admin")
 
     facts_dict = _coerce_facts(facts)
     for obj_name, create_route in _create_routes_from_facts(facts_dict):

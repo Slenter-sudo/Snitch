@@ -53,6 +53,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional admin password for testing admin-only cells",
     )
     run_parser.add_argument(
+        "--tokens",
+        nargs="+",
+        action="extend",
+        default=None,
+        metavar="ROLE=TOKEN",
+        help="Skip signup/login and use pre-issued tokens (e.g. --tokens userA=xxx userB=yyy)",
+    )
+    run_parser.add_argument(
         "--live",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -131,6 +139,7 @@ def run_scan(args: argparse.Namespace, feed: LiveFeed | None = None) -> bool:
             base_url=args.url,
             admin_email=args.admin_email,
             admin_password=args.admin_password,
+            tokens=args.tokens,
             repo_path=args.repo,
             facts_file=facts_path,
             matrix_file=matrix_path,

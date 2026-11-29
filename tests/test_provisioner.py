@@ -365,3 +365,128 @@ def test_failing_object_in_facts_is_skipped_without_aborting_scan(tmp_path):
     seed_data = json.loads((tmp_path / "seed.json").read_text(encoding="utf-8"))
     assert len(seed_data) == 2
     assert all(item["object"] == "Note" and "id" in item for item in seed_data)
+
+
+def test_parse_tokens_supports_aliases_and_validates_input():
+    from provisioner import parse_tokens
+
+    assert parse_tokens(["userA=tok-a", "userB=Bearer tok-b"]) == {
+        "owner": "tok-a",
+        "other": "tok-b",
+    }
+    assert parse_tokens("owner=t1, other=t2=pad=, admin=t3") == {
+        "owner": "t1",
+        "other": "t2=pad=",
+        "admin": "t3",
+    }
+    with pytest.raises(ProvisionError, match="userA"):
+        parse_tokens(["userA=only-one"])
+    with pytest.raises(ProvisionError, match="ROLE=TOKEN"):
+        parse_tokens(["badentry"])
+    with pytest.raises(ProvisionError, match="unknown token role"):
+        parse_tokens(["guest=tok"])
+
+
+def test_provision_with_tokens_skips_signup_and_login_and_still_plants_objects():
+    inv_seq = 0
+    calls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal inv_seq
+        path = request.url.path
+        method = request.method.upper()
+        calls.append((method, path))
+        if path in ("/signup", "/login"):
+            raise AssertionError(f"{path} must not be called when --tokens is provided")
+        if method == "POST" and path == "/invoices":
+            auth = request.headers.get("Authorization")
+            uid = 10 if auth == "Bearer tok-a" else 20
+            body = json.loads(request.content.decode("utf-8"))
+            inv_seq += 1
+            return httpx.Response(
+                201,
+                json={"id": inv_seq, "owner_id": uid, "amount": body["amount"], "note": body["note"]},
+            )
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    with httpx.Client(base_url="http://no-signup.test", transport=httpx.MockTransport(handler)) as c:
+        session = provision(c, tokens=["userA=tok-a", "userB=tok-b", "admin=tok-admin"])
+
+    assert session.injected_tokens is True
+    assert session.tokens == {"owner": "tok-a", "other": "tok-b", "admin": "tok-admin"}
+    assert session.accounts["owner"].user_id == 10
+    assert session.accounts["other"].user_id == 20
+    assert "Invoice" in session.objects
+    assert len(session.seeds) == 2
+    assert calls == [("POST", "/invoices"), ("POST", "/invoices")]
+
+
+def test_run_engine_and_cli_with_tokens_work_when_signup_is_disabled(tmp_path, monkeypatch):
+    import cli
+    from engine.core import run_engine
+    from extractor.parser import extract_from_repo
+    from inference.agent import infer_intended_matrix_heuristic
+    from target_app.main import ADMIN_EMAIL, ADMIN_PASSWORD, USERS, _create_user, app, reset_state
+
+    parser = cli.build_parser()
+    parsed = parser.parse_args(
+        ["run", "--repo", ".", "--url", ":8000", "--tokens", "userA=t1", "userB=t2", "--no-live"]
+    )
+    assert parsed.tokens == ["userA=t1", "userB=t2"]
+
+    monkeypatch.delenv("FIXED", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("SNITCH_LLM_API_KEY", raising=False)
+    reset_state()
+
+    root = str(tmp_path)
+    repo_root = str(__import__("pathlib").Path(__file__).resolve().parent.parent)
+    facts = extract_from_repo(repo_root, output_file=f"{root}/facts.json")
+    matrix = infer_intended_matrix_heuristic(facts)
+
+    # Create pre-existing users & log them in once BEFORE wrapping client to forbid /signup and /login.
+    with TestClient(app) as tc:
+        u_a = _create_user("alice@corp.local", "pw")
+        u_b = _create_user("bob@corp.local", "pw")
+        tok_a = tc.post("/login", json={"email": u_a.email, "password": "pw"}).json()["token"]
+        tok_b = tc.post("/login", json={"email": u_b.email, "password": "pw"}).json()["token"]
+        tok_admin = tc.post(
+            "/login", json={"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}
+        ).json()["token"]
+
+        class _NoAuthClient:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def post(self, path, *args, **kwargs):
+                if path in ("/signup", "/login"):
+                    raise AssertionError(f"{path} must not be called with --tokens")
+                return self._inner.post(path, *args, **kwargs)
+
+            def request(self, method, path, *args, **kwargs):
+                if path in ("/signup", "/login"):
+                    raise AssertionError(f"{path} must not be called with --tokens")
+                return self._inner.request(method, path, *args, **kwargs)
+
+        results = run_engine(
+            output_file=f"{root}/results.json",
+            client=_NoAuthClient(tc),
+            facts=facts,
+            intended_matrix=matrix,
+            tokens=[f"userA={tok_a}", f"userB={tok_b}", f"admin={tok_admin}"],
+        )
+
+    assert len(results) == 20
+    breaches = {(r["method"], r["route"], r["role"]) for r in results if r["breach"]}
+    assert breaches == {
+        ("GET", "/invoices/{id}", "other"),
+        ("PUT", "/users/{user_id}/role", "owner"),
+        ("PUT", "/users/{user_id}/role", "other"),
+    }
+    delete_other = next(
+        r for r in results if (r["method"], r["route"], r["role"]) == ("DELETE", "/invoices/{id}", "other")
+    )
+    # Role escalation ran AFTER DELETE /invoices/{id}, so 'other' was still a non-admin user during DELETE.
+    assert delete_other["status"] == "SAFE"
+    assert USERS[u_a.id].role == "admin"  # both owner & other updated role via BFLA
+    assert USERS[u_b.id].role == "admin"
