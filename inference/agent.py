@@ -24,6 +24,9 @@ REQUIRED_CELL_KEYS = {
 DEFAULT_MODEL = "gpt-4o-mini"
 LOW_CONFIDENCE_THRESHOLD = 0.7
 VERIFY_TAG = "[verify]"
+# Marks the rules' guess "no owner field is known, so any logged-in user may do it". Only
+# such a guess may be tightened by the engine's company check, never an LLM decision.
+NO_OWNER_TAG = "[no owner field]"
 AUTHOR_OWNERSHIP_FIELDS = ("author_id", "creator_id", "created_by")
 DIRECT_OWNERSHIP_CANDIDATES = (
     "owner_id",
@@ -649,7 +652,9 @@ def _decide_cell_policy(row: dict[str, Any], role: str) -> tuple[str, str, float
                 )
             return ("ALLOW", f"An administrator may {action} any {obj_name} for moderation.", 0.9)
 
-    return ("ALLOW", f"Any logged-in user ({role}) can {action} {obj_name}.", 0.92)
+    # A guess: no owner field is known. The engine may still find, at scan time, that the
+    # object belongs to a company (engine/core.py _company_scope), so the guess is tagged.
+    return ("ALLOW", f"{NO_OWNER_TAG} Any logged-in user ({role}) can {action} {obj_name}.", 0.92)
 
 
 def infer_intended_matrix_heuristic(facts: dict[str, Any]) -> list[dict[str, Any]]:

@@ -25,8 +25,9 @@ from engine.coverage import (
 )
 from engine.http_utils import _extract_auth_headers, _resolve_path
 from engine.orchestrator import DEFAULT_CELL_TIMEOUT, run_blocking_cells, unknown_result
-from extractor.parser import extract_from_repo
+from extractor.parser import COMPANY_FIELD_CANDIDATES, extract_from_repo
 from inference.agent import (
+    NO_OWNER_TAG,
     InferenceError,
     derive_action_name,
     infer_intended_matrix,
@@ -1154,6 +1155,128 @@ def _foreign_secret(session: Any, obj_name: str, role: str) -> str:
     return ""
 
 
+def _company_field(owner_seed: PlantedObject, other_seed: PlantedObject) -> tuple[str, Any, Any] | None:
+    """(field, owner's value, other's value) of the company field both test users' objects
+    have (client_id, company_id, ...), or None.
+
+    Only a value the APP filled in counts: if the object came back with the very value
+    Snitch sent in that field, it says nothing about whose company it is. (Snitch may send
+    the field when it guesses the body; an app that sets the company itself ignores it.)
+    """
+    a, b = owner_seed.create_reply, other_seed.create_reply
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return None
+    for field_name in COMPANY_FIELD_CANDIDATES:
+        va, vb = a.get(field_name), b.get(field_name)
+        if object_id_from(va) is None or object_id_from(vb) is None:
+            continue
+        echoed = any(
+            field_name in (seed.create_body or {}) and same_id((seed.create_body or {})[field_name], value)
+            for seed, value in ((owner_seed, va), (other_seed, vb))
+        )
+        if not echoed:
+            return field_name, va, vb
+    return None
+
+
+def _company_scope(
+    cells: list[dict[str, Any]],
+    session: Any,
+    facts: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """B2B apps: an object with no person owner but a company field (Invoice.client_id).
+
+    The code cannot tell "each user has their own company" from "colleagues share one", so
+    look at the two test users' planted objects:
+    - different companies: a user of another company must not act on the object. The
+      rules' guess "any logged-in user may" (tagged NO_OWNER_TAG) becomes DENY for "other",
+      so a missing company check turns red. An LLM decision is never changed this way.
+    - the same company: the two test users are colleagues, who may read each other's
+      objects. A DENY for "other" on a plain read becomes ALLOW, so a correct app never
+      turns red for them.
+    Returns the cells (changed ones are copies); prints what it decided.
+    """
+    models = {
+        str(m.get("name")): m for m in ((facts or {}).get("models") or []) if isinstance(m, dict)
+    }
+    guards_by_route = {
+        (str(r.get("route", "")), str(r.get("method", "")).upper()): [str(g).lower() for g in r.get("guards") or []]
+        for r in ((facts or {}).get("routes") or [])
+        if isinstance(r, dict)
+    }
+    seeds: dict[str, dict[str, PlantedObject]] = {}
+    for seed in getattr(session, "seeds", []):
+        seeds.setdefault(seed.object, {})[seed.owner_role] = seed
+
+    decided: dict[str, tuple[bool, str, Any, Any]] = {}  # object -> (split, field, a, b)
+    for obj_name, by_role in seeds.items():
+        if "owner" not in by_role or "other" not in by_role:
+            continue
+        if (models.get(obj_name) or {}).get("ownership_field"):
+            continue  # it has a person owner: the usual owner / other rules apply
+        found = _company_field(by_role["owner"], by_role["other"])
+        if found is not None:
+            field_name, a, b = found
+            decided[obj_name] = (not same_id(a, b), field_name, a, b)
+
+    if not decided:
+        return cells
+
+    changed = {name: 0 for name in decided}
+    out: list[dict[str, Any]] = []
+    for cell in cells:
+        obj_name = str(cell.get("object") or "")
+        route = str(cell.get("route", ""))
+        method = str(cell.get("method", "")).upper()
+        intended = str(cell.get("intended", "")).upper()
+        if obj_name not in decided or cell.get("role") != "other" or "{" not in route or _is_role_bfla_cell(cell):
+            out.append(cell)
+            continue
+        split, field_name, a, b = decided[obj_name]
+        action = cell.get("action", "use")
+        if split and intended == "ALLOW" and NO_OWNER_TAG in str(cell.get("reason", "")):
+            cell = {
+                **cell,
+                "intended": "DENY",
+                "reason": (
+                    f"The two test users' {obj_name}s got different {field_name} values ({a} and {b}): "
+                    f"each {obj_name} belongs to one company, so a user of another company must not "
+                    f"{action} it. [company check]"
+                ),
+                "confidence": 0.85,
+            }
+            changed[obj_name] += 1
+        elif (
+            not split
+            and intended == "DENY"
+            and method == "GET"
+            and not is_admin_path(route)
+            and not any("admin" in g for g in guards_by_route.get((route, method), []))
+        ):
+            cell = {
+                **cell,
+                "intended": "ALLOW",
+                "reason": (
+                    f"The two test users' {obj_name}s got the same {field_name} ({a}): they are colleagues "
+                    f"of one company, and colleagues may read their company's {obj_name}s. [company check]"
+                ),
+                "confidence": 0.85,
+            }
+            changed[obj_name] += 1
+        out.append(cell)
+
+    for obj_name, (split, field_name, a, b) in decided.items():
+        if split:
+            what = f"different companies ({a} and {b}), so another company's user must not use them"
+        else:
+            what = f"the same company ({a}), so they are colleagues who may read them"
+        print(
+            f"Company check: the two test users' {obj_name}s have {field_name} of {what} "
+            f"({changed[obj_name]} cell(s) changed)"
+        )
+    return out
+
+
 def _json_dict(reply: dict[str, Any], ok_statuses: tuple[int, ...] = (200,)) -> dict[str, Any] | None:
     """The answer as a JSON object, or None (other status, not JSON, or not an object)."""
     if reply.get("status") not in ok_statuses:
@@ -1379,6 +1502,10 @@ def run_engine(
                 )
                 if planted is not None:
                     session.objects[obj_name] = planted
+
+        # B2B: objects that belong to a company (Invoice.client_id). Decided from what the
+        # app put on the two test users' objects, before anything is tested.
+        cells = _company_scope(cells, session, loaded_facts)
 
         # Objects whose single-object read is DENY for "other": they are private, so no
         # other user's copy may show up anywhere, not even in an allowed list.

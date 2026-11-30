@@ -38,6 +38,22 @@ _USER_LIKE_FIELDS = {"email", "password", "password_hash", "hashed_password", "u
 # Without a model in the code to tell, they are NOT taken as a person: a missed hole is
 # better than a red cell for colleagues who share their company's data on purpose.
 _COMPANY_OR_PERSON_WORDS = {"client", "account"}
+# Fields that may name the COMPANY an object belongs to (B2B apps). The code alone cannot
+# tell "each user has their own company" from "colleagues share one", so the engine decides
+# at scan time: it compares the field on the two test users' objects (engine/core.py
+# _company_scope). An object that already has a person owner (owner_id, ...) is not touched.
+COMPANY_FIELD_CANDIDATES = (
+    "company_id",
+    "organization_id",
+    "organisation_id",
+    "org_id",
+    "client_id",
+    "account_id",
+    "workspace_id",
+    "team_id",
+    "business_id",
+    "firm_id",
+)
 
 
 def names_a_person(field_name: str, models_fields: dict[str, list[str]]) -> bool:
