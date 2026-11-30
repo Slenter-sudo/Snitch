@@ -123,6 +123,11 @@ def new_marker() -> str:
     return f"MARKER-{uuid.uuid4().hex[:6]}"
 
 
+def new_probe() -> str:
+    """A unique word a write test puts into an object, to check later that it changed."""
+    return f"PROBE-{uuid.uuid4().hex[:6]}"
+
+
 def _fail(what: str, response: httpx.Response) -> ProvisionError:
     body = response.text[:200]
     return ProvisionError(f"{what} failed: HTTP {response.status_code} {body}")

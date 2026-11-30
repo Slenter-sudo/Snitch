@@ -11,7 +11,8 @@ is a false alarm). Two modes:
   cost      = LLM tokens (and $ at the price below), and seconds per scan
 
 Run from the Snitch folder (needs the LLM key in .env for the llm mode):
-  .venv/bin/python evaluation/score.py              # both modes
+  .venv/bin/python evaluation/score.py              # both modes, llm mode 3 times
+  .venv/bin/python evaluation/score.py --runs 6     # llm mode 6 times
   .venv/bin/python evaluation/score.py --rules-only # no key needed
 Writes evaluation/results.json and evaluation/results.md.
 """
@@ -248,7 +249,9 @@ def write_report(report: dict[str, Any], path: str) -> None:
                      f"{tokens:,} |")
     lines += ["", f"Cost uses US${PRICE_PER_M[0]} / US${PRICE_PER_M[1]} per 1M input / output tokens "
               "(Groq price, checked 2026-11-29); the token counts are exact.",
-              "These are apps we wrote ourselves, so we know every hole; they are not a third-party benchmark.", ""]
+              "These are apps we wrote ourselves, so we know every hole; they are not a third-party benchmark.",
+              "The LLM's answers vary between runs, so each llm run is listed on its own row; "
+              "quote the worst run, not the best one.", ""]
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
 
@@ -256,10 +259,17 @@ def write_report(report: dict[str, Any], path: str) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--rules-only", action="store_true", help="skip the LLM mode (no key needed)")
+    parser.add_argument("--runs", type=int, default=3,
+                        help="how many times to run the llm mode (its answers vary between runs)")
     parser.add_argument("--out", default=HERE, help="where to write results.json and results.md")
     args = parser.parse_args()
 
-    modes = ["rules"] if args.rules_only else ["rules", "llm"]
+    if args.runs < 1:
+        parser.error("--runs must be at least 1")
+    # The LLM does not give the same answer every time, so one llm run proves little:
+    # each run gets its own row ("llm run 1", "llm run 2", ...).
+    llm_modes = ["llm"] if args.runs == 1 else [f"llm run {i}" for i in range(1, args.runs + 1)]
+    modes = ["rules"] if args.rules_only else ["rules", *llm_modes]
     rows: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory() as workdir:
         for mode in modes:

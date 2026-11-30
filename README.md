@@ -97,7 +97,7 @@ Then go to http://127.0.0.1:8080/viewer/. For the saved example: http://127.0.0.
 - `cli.py` runs the whole scan.
 - `target_app/` is the demo app with the planted holes ([more](target_app/README.md)).
 - `extractor/` reads the app's code (without running it) and lists its routes in `facts.json`.
-- `inference/` decides who should be allowed to do what (`intended_matrix.json`). With an OpenAI key in `.env` it asks a small LLM; without one it uses simple rules. The console says which one was used.
+- `inference/` decides who should be allowed to do what (`intended_matrix.json`). With an LLM key in `.env` (`SNITCH_LLM_API_KEY`, plus `SNITCH_LLM_BASE_URL` and `SNITCH_LLM_MODEL` for any OpenAI-compatible provider such as Groq; `OPENAI_API_KEY` also works) it asks a small LLM; without one it uses simple rules. With `--matrix` it uses a saved `intended_matrix.json` instead. The console says which one was used.
 - `provisioner/` creates the test users and plants the secrets.
 - `engine/` sends the requests, up to 50 at the same time, and runs the live page.
 - `oracle/` decides for each answer: leak, safe or unknown. The LLM never decides this.
@@ -131,7 +131,8 @@ python -m pytest
 - Routes with more than one id in the path (like `/projects/{project_id}/notes/{id}`) stay grey.
 - Only FastAPI apps are supported, and only routes added directly to `app`. Routes added through `APIRouter` with a prefix get the wrong path.
 - Role changes (BFLA) are found for routes that end in `/role`. Other kinds of admin-only actions are only checked by reading them, not by trying them.
-- For changes like PUT, Snitch cannot yet check what changed, so those squares stay grey unless the answer shows the planted secret.
+- After a write (PUT, PATCH, POST on an object, DELETE) Snitch reads the object back as its owner. If there is no GET route for it, or the write only sends numbers, the change cannot be checked and the square stays grey unless the answer shows the planted secret.
+- The LLM's answers vary a little between runs. For a live demo, scan once, keep `output/intended_matrix.json`, and pass it with `--matrix` (same answers every time, no LLM wait).
 
 ## Safety
 

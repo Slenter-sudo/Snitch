@@ -799,7 +799,7 @@ def test_run_engine_marks_put_200_and_unprovisioned_objects_as_unknown() -> None
             inv_seq += 1
             body = json.loads(request.content.decode("utf-8"))
             return httpx.Response(200, json={"id": inv_seq, "note": body.get("note", "")})
-        if method == "PUT" and path == "/invoices/1":
+        if method == "PUT" and path.startswith("/invoices/"):  # each write gets a fresh invoice
             return httpx.Response(200, json={"ok": True})
         return httpx.Response(404, json={"detail": "Not Found"})
 

@@ -67,7 +67,9 @@ Each item has:
 - role: owner, other, admin or anon
 - intended: ALLOW or DENY
 - reason: one sentence explaining why the LLM decided this
-- confidence: a number from 0 to 1 showing how sure the LLM is. Low numbers are shown as UNKNOWN or marked for a person to check.
+- confidence: a number from 0 to 1 showing how sure the LLM is. Cells below 0.7 are still tested like any other cell, but their reason starts with "[verify]" so a person checks the intention. Low confidence never turns a cell grey.
+
+The route and method always match facts.json: if the LLM copies them wrong, Snitch takes them from the code (the object and action point to exactly one route). On routes without an object id (creating or listing), owner and other always get the same answer. To skip the LLM, pass a saved file with `--matrix`.
 
 
 3. results.json
@@ -78,23 +80,23 @@ Each item has:
 - object, action, route, method, role, intended: copied from intended_matrix.json
 - status: the verdict. The viewer colors the cell from this field.
 - http_status: the number the server answered with, for example 200 or 403. It is null if there was no answer.
-- secret_found: true if the secret we planted (MARKER-xxxx) showed up in the response. secret_found only means a breach when the intended value is DENY.
+- secret_found: true if a planted secret (MARKER-xxxx) the caller must not see showed up in the response. For DENY cells that is the target object's secret. For ALLOW cells without an object id (for example a list), it is another user's secret, when that object type is private ("other" may not read it one by one); a list that shows it is a BREACH too.
 - breach: true when the status is BREACH
 - poc: the proof
 - unknown_reason (only when status is UNKNOWN): a short, plain reason why the cell is grey, for example "no admin account: pass --admin-email and --admin-password" or "the app crashed (HTTP 500)".
 - reason, confidence (optional): copied from intended_matrix.json, so the viewer can show why the cell was expected to be ALLOW or DENY and whether a person should check it.
 
 The three possible statuses:
-- BREACH: access that should have been blocked really happened. Either the planted secret leaked or an object was changed.
-- SAFE: the result matched the intention. Forbidden access was blocked, or allowed access worked.
-- UNKNOWN: the cell was not tested, or its result cannot be trusted. For example, no matching object was found, or the LLM's confidence was low. It is shown in grey and never hidden.
+- BREACH: access that should have been blocked really happened. Either the planted secret leaked or an object was changed (deleted, or a read-back shows the PROBE-xxxx word the write put in).
+- SAFE: the result matched the intention. Forbidden access was refused with 401, 403 or 404 (no other status counts as refused), or allowed access worked.
+- UNKNOWN: the cell was not tested, or its result cannot be trusted. For example, no matching object was found, the app answered 400, 422, 429 or 500, or a write was accepted but its change could not be checked. It is shown in grey and never hidden.
 
 Note that status and http_status are two different things. Status is our verdict. http_status is only the raw number from the server.
 
 The proof (poc) has three parts:
 - curl: a command that repeats the request. Use <token> as a placeholder and never put a real token here.
 - response: what the server answered, with the planted secret visible
-- fix: a one-line suggestion for fixing the problem. It stays empty until the fix agent exists.
+- fix: a one-line suggestion for fixing the problem, filled in for red cells after all cells are tested (from the fix LLM, or from built-in hints without a key). Empty for other cells.
 - repro (only on red cells that a brand-new user can repeat): {"bash": "...", "powershell": "..."}. Short scripts a judge can paste into a terminal: they sign up a new user through the app, log in, send the same request, and say what to look for (the leaked MARKER, or the new role). They never contain a Snitch token.
 
 

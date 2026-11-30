@@ -29,10 +29,11 @@ import queue
 import threading
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -103,11 +104,35 @@ async def _page_closed(ws: WebSocket, wait: float) -> bool:
     return message.get("type") == "websocket.disconnect"
 
 
+LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def _is_local_page(host: str | None, origin: str | None) -> bool:
+    """True if a WebSocket comes from the live page itself (or a non-browser client).
+
+    Host must be a local name (blocks DNS rebinding). A browser always sends Origin: it
+    must be http(s)://<the same host:port>. No Origin means a script, not a web page.
+    """
+    if not host:
+        return False
+    host_name = urlsplit(f"//{host}").hostname
+    if host_name not in LOCAL_HOSTS:
+        return False
+    if origin is None:
+        return True
+    parts = urlsplit(origin)
+    return parts.scheme in ("http", "https") and parts.netloc == host
+
+
 def create_live_app(feed: LiveFeed, output_dir: str) -> FastAPI:
     app = FastAPI(title="Snitch live matrix", docs_url=None, redoc_url=None, openapi_url=None)
 
     @app.middleware("http")
     async def always_fresh(request, call_next):
+        # A page on another site that points its own name at 127.0.0.1 (DNS rebinding)
+        # would send its own Host: refuse it, so it cannot read the results.
+        if not _is_local_page(request.headers.get("host"), None):
+            return PlainTextResponse("Bad host", status_code=400)
         # Browsers otherwise keep an old copy of the page between runs (e.g. on demo day).
         response = await call_next(request)
         response.headers["Cache-Control"] = "no-cache"
@@ -126,6 +151,11 @@ def create_live_app(feed: LiveFeed, output_dir: str) -> FastAPI:
 
     @app.websocket("/ws")
     async def live(ws: WebSocket) -> None:
+        # Browsers let any website open a WebSocket to 127.0.0.1, so only the live page
+        # itself may connect: the Host must be local and the Origin (if any) the same host.
+        if not _is_local_page(ws.headers.get("host"), ws.headers.get("origin")):
+            await ws.close(code=1008)  # policy violation
+            return
         await ws.accept()
         feed.client_connected()
         cursor = 0

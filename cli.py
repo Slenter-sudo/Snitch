@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 import sys
 import time
@@ -19,7 +20,7 @@ ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from engine.core import run_engine
+from engine.core import load_intended_matrix, run_engine
 from engine.live import DEFAULT_LIVE_PORT, DEFAULT_PACE, LiveFeed, LiveServer
 from extractor.parser import extract_from_repo
 from inference.agent import InferenceError, infer_intended_matrix
@@ -67,6 +68,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--tokens-file",
         default=None,
         help="Path to a JSON or KEY=VALUE file with pre-issued tokens",
+    )
+    run_parser.add_argument(
+        "--matrix",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Use a saved intended_matrix.json instead of asking the LLM "
+            "(same answers every run, no LLM wait; good for a live demo)"
+        ),
     )
     run_parser.add_argument(
         "--live",
@@ -140,8 +150,12 @@ def run_scan(args: argparse.Namespace, feed: LiveFeed | None = None) -> bool:
     try:
         status("Reading the code")
         extract_from_repo(args.repo, output_file=facts_path)
-        status("Deciding who should be allowed to do what")
-        infer_intended_matrix(facts_path, output_file=matrix_path)
+        if args.matrix:
+            status("Using the saved matrix of who should be allowed to do what")
+            use_saved_matrix(args.matrix, facts_path, matrix_path)
+        else:
+            status("Deciding who should be allowed to do what")
+            infer_intended_matrix(facts_path, output_file=matrix_path)
         results = run_engine(
             output_file=results_path,
             base_url=args.url,
@@ -154,7 +168,7 @@ def run_scan(args: argparse.Namespace, feed: LiveFeed | None = None) -> bool:
             matrix_file=matrix_path,
             on_event=feed.publish if feed is not None else None,
         )
-    except (InferenceError, ProvisionError, RuntimeError, httpx.HTTPError) as exc:
+    except (InferenceError, ProvisionError, RuntimeError, httpx.HTTPError, OSError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         if feed is None:
             sys.exit(1)
@@ -164,6 +178,16 @@ def run_scan(args: argparse.Namespace, feed: LiveFeed | None = None) -> bool:
     breaches = sum(1 for item in results if item["breach"])
     print(f"Done: {len(results)} cells checked, {breaches} breaches written to {results_path}")
     return True
+
+
+def use_saved_matrix(saved_path: str, facts_path: str, matrix_path: str) -> None:
+    """Check a saved intended_matrix.json against this scan's facts.json and use it."""
+    with open(facts_path, "r", encoding="utf-8") as f:
+        facts = json.load(f)
+    cells = load_intended_matrix(saved_path, facts=facts)  # every row of the code, real routes
+    with open(matrix_path, "w", encoding="utf-8") as f:
+        json.dump(cells, f, indent=4, ensure_ascii=False)
+    print(f"Inference: saved matrix {saved_path} ({len(cells)} cells)")
 
 
 def run_live(args: argparse.Namespace) -> None:

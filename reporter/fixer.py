@@ -329,7 +329,9 @@ def suggest_fix_heuristic(
         or any("admin" in g.lower() for g in guards)
         or (not ownership_field and not ownership_parent)
     )
-    if is_role_or_admin_bfla:
+    if is_role_or_admin_bfla or role == "owner":
+        # An "owner" red cell means a normal user did a staff-only thing to their OWN object
+        # (e.g. approving their own refund): an owner check would let it through, a role check won't.
         admin_guard = next((g for g in guards if "admin" in g.lower()), "require_admin")
         return _normalize_one_line_fix(
             f'Require admin role, e.g. if {user_var}.role != "admin": '
@@ -347,6 +349,15 @@ def suggest_fix_heuristic(
         f"Add an owner check on the parent resource ({ownership_parent}), "
         f'e.g. verify it belongs to {user_var}.id (unless {user_var}.role == "admin") or raise HTTPException(status_code=403).'
     )
+
+
+_FRAMEWORK_LANGUAGE = {"fastapi": "Python (FastAPI)"}
+
+
+def _app_language(facts: dict[str, Any] | None) -> str:
+    """'Python (FastAPI)' from facts.json's app.framework (the only framework Snitch reads)."""
+    framework = str(((facts or {}).get("app") or {}).get("framework") or "fastapi").lower()
+    return _FRAMEWORK_LANGUAGE.get(framework, framework)
 
 
 def _strip_json_fences(content: str) -> str:
@@ -374,7 +385,8 @@ def _request_llm_fix(
         "You are given the endpoint source code, route authorization metadata, and the verified exploit proof. "
         "Return STRICT JSON ONLY as {\"fix\": \"<one-line fix>\"}. "
         "The fix must be ONE concise single line with no newlines or markdown fences, tailored to the route code "
-        "(for example: an inline ownership or role check matching the handler's variable names, or a real existing guard dependency)."
+        "(for example: an inline ownership or role check matching the handler's variable names, or a real existing guard dependency). "
+        f"The app is written in {_app_language(facts)}: the fix must be code in that language and framework, never another one."
     )
     user_payload = {
         "finding": {
