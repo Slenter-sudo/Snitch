@@ -2,6 +2,7 @@
 
 **Every API needs a snitch.** Snitch finds the places where one user of an API can see or change another user's data, or do what only an admin may do, and proves each one with a real request.
 
+**Демо-відео:**  https://drive.google.com/drive/folders/1RX6O3jEIl5kzH1YFbqCsNCRzPFS8J8E0?usp=sharing
 ## Що робить Snitch
 
 Уявіть інтернет-магазин. Ви заходите у свій акаунт, відкриваєте своє замовлення номер 41, а потім просто міняєте в адресі 41 на 42. І бачите чуже замовлення: чужу адресу, чужі покупки. Це і є дірка, яку шукає Snitch.
