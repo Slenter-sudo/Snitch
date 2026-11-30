@@ -44,14 +44,8 @@ def _read_dotenv(env_path: str = _ENV_PATH) -> dict[str, str]:
 
 
 def _lookup_setting(*names: str, dotenv: dict[str, str]) -> str | None:
-    for name in names:
-        env_val = os.environ.get(name)
-        if env_val and env_val.strip():
-            return env_val.strip()
-        file_val = dotenv.get(name)
-        if file_val:
-            return file_val
-    return None
+    """Same rule as inference: an empty environment variable means "none" (no .env lookup)."""
+    return llm_agent._lookup_setting(*names, dotenv=dotenv)
 
 
 def _is_red_cell(result: dict[str, Any]) -> bool:
@@ -292,7 +286,34 @@ def _lookup_ownership_metadata(
             ownership_parent = ownership_parent or model.get("ownership_parent")
             break
 
+    if not ownership_field and facts and isinstance(facts.get("models"), list):
+        # facts.json only knows direct owners; inference also knows owners through a parent
+        # (a Note owned through its Project's owner_id), so the fix checks the right thing.
+        fields, parents, _slugs = llm_agent._resolve_model_ownership(facts)
+        ownership_field = fields.get(str(obj_name)) or None
+        ownership_parent = ownership_parent or parents.get(str(obj_name))
+
     return ownership_field, ownership_parent, guards
+
+
+def _users_company_expr(user_var: str, company_field: str, facts: dict[str, Any] | None) -> str:
+    """How the caller's company is written: user.client_id when the app's user model has
+    that field (a user-like model: email or password), else a placeholder that says so."""
+    for model in (facts or {}).get("models") or []:
+        fields = {str(f).lower() for f in (model.get("fields") or [])} if isinstance(model, dict) else set()
+        if company_field in fields and fields & {"email", "password", "password_hash", "hashed_password", "username"}:
+            return f"{user_var}.{company_field}"
+    return f"<{user_var}'s company id>"
+
+
+def _compares_company_with_user_id(fix: str, company_field: str) -> bool:
+    """invoice.client_id != me.id, me.id == invoice.client_id: the company is compared
+    with the user's own id, which is wrong for a B2B object."""
+    field = re.escape(company_field)
+    return bool(
+        re.search(rf"\.{field}\s*[!=]=\s*\w+\.id\b", fix)
+        or re.search(rf"\b\w+\.id\s*[!=]=\s*\w+\.{field}\b", fix)
+    )
 
 
 _ADMIN_WORDS = {"admin", "admins", "superuser", "staff", "manager", "managers", "moderator"}
@@ -336,6 +357,17 @@ def suggest_fix_heuristic(
     ownership_field, ownership_parent, guards = _lookup_ownership_metadata(result, facts)
     user_var, obj_var = _inspect_route_ast(route_code or "", obj_name)
 
+    company_field = result.get("_company_field")
+    if company_field and role != "anon":
+        # B2B: the object belongs to a company. Compare it with the CALLER'S COMPANY, never
+        # with the caller's own id (invoice.client_id != me.id would lock everyone out).
+        mine = _users_company_expr(user_var, company_field, facts)
+        return _normalize_one_line_fix(
+            f'Add a company check, e.g. if {user_var}.role != "admin" and '
+            f"{obj_var}.{company_field} != {mine}: "
+            f'raise HTTPException(status_code=403, detail="Not your company\'s {obj_name}").'
+        )
+
     if role == "anon":
         # The app's own login check: this route's, or the one the app's other routes use.
         auth_guard = next(
@@ -370,13 +402,15 @@ def suggest_fix_heuristic(
             f'raise HTTPException(status_code=403, detail="Admins only"){also}.'
         )
 
-    if ownership_field:
+    if ownership_field and not ownership_parent:
         return _normalize_one_line_fix(
             f'Add an owner check, e.g. if {user_var}.role != "admin" and '
             f'{obj_var}.{ownership_field} != {user_var}.id: '
             f'raise HTTPException(status_code=403, detail="Not allowed").'
         )
 
+    # Owned through a parent (a Note through its Project): {ownership_field} is the PARENT's
+    # id, so comparing it with the user's id would be wrong; check the parent's owner.
     return _normalize_one_line_fix(
         f"Add an owner check on the parent resource ({ownership_parent}), "
         f'e.g. verify it belongs to {user_var}.id (unless {user_var}.role == "admin") or raise HTTPException(status_code=403).'
@@ -420,6 +454,13 @@ def _request_llm_fix(
         "(for example: an inline ownership or role check matching the handler's variable names, or a real existing guard dependency). "
         f"The app is written in {_app_language(facts)}: the fix must be code in that language and framework, never another one."
     )
+    company_field = result.get("_company_field")
+    if company_field:
+        system_prompt += (
+            f" This object belongs to a COMPANY through its field {company_field}, not to one person: the fix "
+            f"must compare the object's {company_field} with the CALLER'S company (the {company_field} of the "
+            "logged-in user, or however the code gets the user's company), never with the user's own id."
+        )
     user_payload = {
         "finding": {
             "object": result.get("object"),
@@ -431,6 +472,7 @@ def _request_llm_fix(
             "reason": result.get("reason"),
             "ownership_field": ownership_field,
             "ownership_parent": ownership_parent,
+            "company_field": result.get("_company_field"),
             "guards": guards,
         },
         "route_code": route_code or None,
@@ -483,6 +525,11 @@ def _request_llm_fix(
     fix = _normalize_one_line_fix(raw_fix)
     if not fix:
         raise FixError("Fix LLM returned an empty 'fix' suggestion.")
+    company_field = result.get("_company_field")
+    if company_field and _compares_company_with_user_id(fix, company_field):
+        raise FixError(
+            f"Fix LLM compared {company_field} with the user's id; it must be the user's company."
+        )
     return fix
 
 
@@ -620,8 +667,12 @@ class FixSession:
         model: str | None = None,
         base_url: str | None = None,
         require_llm: bool = False,
+        company_fields: dict[str, str] | None = None,
     ) -> None:
         self.facts = facts
+        # B2B: {object: company field} for objects whose companies the app keeps apart
+        # (engine/core.py _company_scope); their fixes compare companies, not users.
+        self.company_fields = dict(company_fields or {})
         self.repo_path = repo_path
         self.require_llm = require_llm
         self._client, self.model, self._has_llm = _resolve_llm_config(
@@ -646,6 +697,9 @@ class FixSession:
         """Return a one-line fix if `result` is a BREACH cell, else empty string."""
         if not _is_red_cell(result):
             return ""
+        company_field = self.company_fields.get(str(result.get("object")))
+        if company_field and result.get("role") != "anon":
+            result = {**result, "_company_field": company_field}  # a copy: results.json is unchanged
 
         method = str(result.get("method", "")).upper()
         route = str(result.get("route", ""))
@@ -705,8 +759,12 @@ def populate_fixes(
     model: str | None = None,
     base_url: str | None = None,
     require_llm: bool = False,
+    company_fields: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Populate `result['poc']['fix']` for every red (BREACH) cell in `results`."""
+    """Populate `result['poc']['fix']` for every red (BREACH) cell in `results`.
+
+    company_fields: {object: company field} for B2B objects (see FixSession).
+    """
     session = FixSession(
         facts=facts,
         repo_path=repo_path,
@@ -715,6 +773,7 @@ def populate_fixes(
         model=model,
         base_url=base_url,
         require_llm=require_llm,
+        company_fields=company_fields,
     )
     for result in results:
         if not isinstance(result, dict):

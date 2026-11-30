@@ -25,8 +25,9 @@ from engine.coverage import (
 )
 from engine.http_utils import _extract_auth_headers, _resolve_path
 from engine.orchestrator import DEFAULT_CELL_TIMEOUT, run_blocking_cells, unknown_result
-from extractor.parser import extract_from_repo
+from extractor.parser import COMPANY_FIELD_CANDIDATES, extract_from_repo
 from inference.agent import (
+    NO_OWNER_TAG,
     InferenceError,
     derive_action_name,
     infer_intended_matrix,
@@ -1154,6 +1155,262 @@ def _foreign_secret(session: Any, obj_name: str, role: str) -> str:
     return ""
 
 
+def _company_field(owner_seed: PlantedObject, other_seed: PlantedObject) -> tuple[str, Any, Any] | None:
+    """(field, owner's value, other's value) of the company field both test users' objects
+    have (client_id, company_id, ...), or None.
+
+    Only a value the APP filled in counts: if the object came back with the very value
+    Snitch sent in that field, it says nothing about whose company it is. (Snitch may send
+    the field when it guesses the body; an app that sets the company itself ignores it.)
+    """
+    a, b = owner_seed.create_reply, other_seed.create_reply
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return None
+    for field_name in COMPANY_FIELD_CANDIDATES:
+        va, vb = a.get(field_name), b.get(field_name)
+        if object_id_from(va) is None or object_id_from(vb) is None:
+            continue
+        echoed = any(
+            field_name in (seed.create_body or {}) and same_id((seed.create_body or {})[field_name], value)
+            for seed, value in ((owner_seed, va), (other_seed, vb))
+        )
+        if not echoed:
+            return field_name, va, vb
+    return None
+
+
+# A list of only the viewer's own objects ("my vacancies"): it shows each user only their
+# own, so it looks like a border between companies even when the objects are public.
+_PERSONAL_LIST_WORDS = {"my", "mine", "me", "own", "self", "personal", "posted", "created"}
+# Keys of a paged list's answer that say there is more than this page.
+_MORE_PAGES_KEYS = ("next", "next_page", "next_cursor", "next_url", "has_more", "has_next", "more")
+_TOTAL_KEYS = ("total", "count", "total_count", "total_items")
+
+
+def _list_routes(obj_name: str, cells: list[dict[str, Any]], facts: dict[str, Any] | None) -> list[str]:
+    """GET routes without an id that list objects of this type (GET /invoices), in order."""
+    routes: list[str] = []
+    for entry in [*((facts or {}).get("routes") or []), *cells]:
+        if (
+            isinstance(entry, dict)
+            and entry.get("object") == obj_name
+            and str(entry.get("method", "")).upper() == "GET"
+            and "{" not in str(entry.get("route", ""))
+            and str(entry["route"]) not in routes
+        ):
+            routes.append(str(entry["route"]))
+    return routes
+
+
+def _is_personal_list(route: str) -> bool:
+    """GET /jobs/mine, /me/jobs, /my-jobs, /jobs/posted: a list of the viewer's own objects."""
+    words = {w for w in re.split(r"[/_\-.]+", route.lower()) if w}
+    return bool(words & _PERSONAL_LIST_WORDS)
+
+
+def _more_pages(body: str) -> bool:
+    """Does a list's answer say it is one page of more (next link, has_more, total > shown)?"""
+    try:
+        data = json.loads(body)
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    if any(data.get(key) for key in _MORE_PAGES_KEYS):
+        return True
+    shown = next((len(v) for v in data.values() if isinstance(v, list)), None)
+    for key in _TOTAL_KEYS:
+        total = data.get(key)
+        if isinstance(total, int) and not isinstance(total, bool) and shown is not None and total > shown:
+            return True
+    return False
+
+
+def _app_keeps_companies_apart(
+    obj_name: str,
+    owner_seed: PlantedObject,
+    other_seed: PlantedObject,
+    session: Any,
+    cells: list[dict[str, Any]],
+    facts: dict[str, Any] | None,
+    normalized_url: str,
+    client: httpx.Client | None,
+) -> bool | None:
+    """Has the app itself shown a border between the two companies?
+
+    True: its list (GET /invoices) shows each test user their own object and not the
+    other's, BOTH ways round, so each company sees only its own objects, and one company
+    reading another's by id is a hole.
+    False: some list shows both objects to someone (the objects are shared or public, like
+    jobs on a job board).
+    None: nothing to learn. A list only of the viewer's own objects (/jobs/mine) is not
+    looked at for proof, and one page of a longer list proves nothing: a page shows the
+    same objects to everyone, so it fails the both-ways test, and a reply that says there
+    are more pages (next, has_more, total > shown) is not taken as proof either.
+    """
+    viewers = {role: session.accounts.get(role) for role in ("owner", "other")}
+    if client is None or viewers["owner"] is None or viewers["other"] is None:
+        return None
+    own = {"owner": owner_seed.secret, "other": other_seed.secret}
+    proof = False
+    for route in _list_routes(obj_name, cells, facts):
+        personal = _is_personal_list(route)
+        apart_here = True
+        for role, token in (*viewers.items(), ("anon", None)):
+            reply = send(token=token, method="GET", path=route, base_url=normalized_url, client=client)
+            if reply["status"] != 200:
+                if role != "anon":  # an anonymous refusal is normal and says nothing
+                    apart_here = False
+                continue
+            body = str(reply["body"])
+            if own["owner"] in body and own["other"] in body:
+                return False  # someone sees both companies' objects in one list: shared
+            if role == "anon" or personal:
+                continue
+            foreign = own["other" if role == "owner" else "owner"]
+            if own[role] not in body or foreign in body or _more_pages(body):
+                apart_here = False
+        if apart_here and not personal:
+            proof = True
+    return True if proof else None
+
+
+def _company_scope(
+    cells: list[dict[str, Any]],
+    session: Any,
+    facts: dict[str, Any] | None,
+    normalized_url: str = "",
+    client: httpx.Client | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """B2B apps: an object with no person owner but a company field (Invoice.client_id).
+
+    The code cannot tell "each user has their own company" from "colleagues share one", so
+    look at the two test users' planted objects:
+    - different companies, AND the app itself keeps them apart (its list shows each company
+      only its own objects, both ways round; not one page of a longer list, and not a list
+      of only the viewer's own objects like /jobs/mine): a user of another company must
+      not act on the object. The
+      rules' guess "any logged-in user may" (tagged NO_OWNER_TAG) becomes DENY for
+      "other", so a missing company check turns red. An LLM decision is never changed.
+      Different companies alone prove nothing: a job board's jobs belong to companies and
+      are still meant for everyone, so without that proof the guess stays.
+    - the same company: the two test users are colleagues. A DENY for "other" on a plain
+      read becomes ALLOW (colleagues may read their company's objects). A DENY for
+      "other" on a write becomes grey (UNKNOWN, with the reason): whether colleagues may
+      change each other's objects is the app's choice, and the code does not tell.
+    Objects with a person owner, directly or through a parent (a Note through its
+    Project's owner_id), are never touched: the usual owner / other rules apply.
+
+    Returns (cells, {object: company field} for objects whose companies are kept apart).
+    Changed cells are copies; prints what it decided when that matters.
+    """
+    from inference.agent import _resolve_model_ownership  # owner fields, also via a parent
+
+    owned_by_person, _parents, _slugs = _resolve_model_ownership(facts or {"models": []})
+    guards_by_route = {
+        (str(r.get("route", "")), str(r.get("method", "")).upper()): [str(g).lower() for g in r.get("guards") or []]
+        for r in ((facts or {}).get("routes") or [])
+        if isinstance(r, dict)
+    }
+    seeds: dict[str, dict[str, PlantedObject]] = {}
+    for seed in getattr(session, "seeds", []):
+        seeds.setdefault(seed.object, {})[seed.owner_role] = seed
+
+    # object -> (different companies, field, owner's value, other's value, kept apart)
+    decided: dict[str, tuple[bool, str, Any, Any, bool | None]] = {}
+    for obj_name, by_role in seeds.items():
+        if "owner" not in by_role or "other" not in by_role:
+            continue
+        if owned_by_person.get(obj_name):
+            continue  # a person owner (directly or via a parent): the usual rules apply
+        found = _company_field(by_role["owner"], by_role["other"])
+        if found is None:
+            continue
+        field_name, a, b = found
+        split = not same_id(a, b)
+        apart = (
+            _app_keeps_companies_apart(
+                obj_name, by_role["owner"], by_role["other"], session, cells, facts, normalized_url, client
+            )
+            if split
+            else None
+        )
+        decided[obj_name] = (split, field_name, a, b, apart)
+
+    if not decided:
+        return cells, {}
+
+    changed = {name: 0 for name in decided}
+    out: list[dict[str, Any]] = []
+    for cell in cells:
+        obj_name = str(cell.get("object") or "")
+        route = str(cell.get("route", ""))
+        method = str(cell.get("method", "")).upper()
+        intended = str(cell.get("intended", "")).upper()
+        if obj_name not in decided or cell.get("role") != "other" or "{" not in route or _is_role_bfla_cell(cell):
+            out.append(cell)
+            continue
+        split, field_name, a, b, apart = decided[obj_name]
+        action = cell.get("action", "use")
+        admin_only = is_admin_path(route) or any(
+            "admin" in g for g in guards_by_route.get((route, method), [])
+        )
+        if split and apart and intended == "ALLOW" and NO_OWNER_TAG in str(cell.get("reason", "")):
+            cell = {
+                **cell,
+                "intended": "DENY",
+                "reason": (
+                    f"The two test users' {obj_name}s got different {field_name} values ({a} and {b}), "
+                    f"and the app's own list shows each company only its own {obj_name}s: a user of "
+                    f"another company must not {action} one. [company check]"
+                ),
+                "confidence": 0.85,
+            }
+            changed[obj_name] += 1
+        elif not split and intended == "DENY" and not admin_only and method == "GET":
+            cell = {
+                **cell,
+                "intended": "ALLOW",
+                "reason": (
+                    f"The two test users' {obj_name}s got the same {field_name} ({a}): they are colleagues "
+                    f"of one company, and colleagues may read their company's {obj_name}s. [company check]"
+                ),
+                "confidence": 0.85,
+            }
+            changed[obj_name] += 1
+        elif not split and intended == "DENY" and not admin_only and is_write_method(method):
+            # Still tested: a refusal (403) is a proven SAFE either way. Only if the app lets
+            # the colleague do it is that not a proven hole (colleagues may be meant to).
+            cell = {
+                **cell,
+                "breach_unproven_reason": (
+                    f"the app let a colleague of the same company ({field_name} {a}) {action} the "
+                    f"{obj_name}; whether colleagues may is the app's choice and the code does not "
+                    "say, so this is not a proven hole"
+                ),
+            }
+            changed[obj_name] += 1
+        out.append(cell)
+
+    for obj_name, (split, field_name, a, b, apart) in decided.items():
+        if split and apart:
+            what = f"different companies ({a} and {b}), and its list keeps them apart"
+        elif split:
+            what = (
+                f"different companies ({a} and {b}), but nothing shows the app keeps them apart "
+                "(its list shows both, or there is no list), so the rules' guess stays"
+            )
+        else:
+            what = f"the same company ({a}): the test users are colleagues"
+        if changed[obj_name] or (split and not apart):
+            count = f" ({changed[obj_name]} cell(s) changed)" if changed[obj_name] else ""
+            print(f"Company check: the two test users' {obj_name}s have {field_name} of {what}{count}")
+    kept_apart = {
+        name: field_name for name, (split, field_name, _a, _b, apart) in decided.items() if split and apart
+    }
+    return out, kept_apart
+
+
 def _json_dict(reply: dict[str, Any], ok_statuses: tuple[int, ...] = (200,)) -> dict[str, Any] | None:
     """The answer as a JSON object, or None (other status, not JSON, or not an object)."""
     if reply.get("status") not in ok_statuses:
@@ -1380,6 +1637,12 @@ def run_engine(
                 if planted is not None:
                     session.objects[obj_name] = planted
 
+        # B2B: objects that belong to a company (Invoice.client_id). Decided from what the
+        # app put on the two test users' objects, before anything is tested.
+        cells, company_fields = _company_scope(
+            cells, session, loaded_facts, normalized_url, active_client
+        )
+
         # Objects whose single-object read is DENY for "other": they are private, so no
         # other user's copy may show up anywhere, not even in an allowed list.
         private_objects = {
@@ -1554,6 +1817,15 @@ def run_engine(
                         "its owner gets 404 on this path too, so the path is probably "
                         "wrong (for example a missing router prefix)"
                     )
+            if result["status"] == "BREACH" and cell.get("breach_unproven_reason"):
+                # The company check: a colleague's write went through. Maybe meant, maybe a
+                # hole: not proven either way, so grey (a refusal stayed green above).
+                result.update(
+                    status="UNKNOWN",
+                    breach=False,
+                    unknown_reason=str(cell["breach_unproven_reason"]),
+                    poc={"curl": "", "response": "", "fix": ""},
+                )
             return result
 
         emit({"type": "plan", "cells": [_plan_entry(c) for c in cells]})
@@ -1574,7 +1846,9 @@ def run_engine(
     # Generate suggested fixes AFTER cell testing so slow/rate-limited LLMs never affect verdicts or timeouts.
     if any(item["breach"] for item in results):
         emit({"type": "status", "text": "Writing fix suggestions for the red cells"})
-    populate_fixes(results, facts=loaded_facts, repo_path=repo_path or REPO_ROOT)
+    populate_fixes(
+        results, facts=loaded_facts, repo_path=repo_path or REPO_ROOT, company_fields=company_fields
+    )
     for index, item in enumerate(results):
         if item["breach"] and item["poc"].get("fix"):
             # The red cell is already on the live page: add its fix there too.

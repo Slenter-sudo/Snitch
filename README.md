@@ -101,14 +101,14 @@ Then go to http://127.0.0.1:8080/viewer/. For the saved example: http://127.0.0.
 - `cli.py` runs the whole scan.
 - `target_app/` is the demo app with the planted holes ([more](target_app/README.md)).
 - `extractor/` reads the app's code (without running it) and lists its routes in `facts.json`.
-- `inference/` decides who should be allowed to do what (`intended_matrix.json`). With an LLM key in `.env` (`SNITCH_LLM_API_KEY`, plus `SNITCH_LLM_BASE_URL` and `SNITCH_LLM_MODEL` for any OpenAI-compatible provider such as Groq; `OPENAI_API_KEY` also works) it asks a small LLM; without one it uses simple rules. With `--matrix` it uses a saved `intended_matrix.json` instead. The console says which one was used.
+- `inference/` decides who should be allowed to do what (`intended_matrix.json`). With an LLM key in `.env` (`SNITCH_LLM_API_KEY`, plus `SNITCH_LLM_BASE_URL` and `SNITCH_LLM_MODEL` for any OpenAI-compatible provider such as Groq; `OPENAI_API_KEY` also works) it asks a small LLM; without one it uses simple rules. With `--matrix` it uses a saved `intended_matrix.json` instead. The console says which one was used. To run with the rules only although `.env` has a key, set the key to `off` for that run: `SNITCH_LLM_API_KEY=off python cli.py run ...` (PowerShell: `$env:SNITCH_LLM_API_KEY="off"` first; `Remove-Item Env:SNITCH_LLM_API_KEY` brings the key from `.env` back). `off`, `none` or an empty value mean "no LLM", for the fix suggestions too.
 - `provisioner/` creates the test users and plants the secrets.
 - `engine/` sends the requests, up to 50 at the same time, and runs the live page.
 - `oracle/` decides for each answer: leak, safe or unknown. The LLM never decides this.
 - `viewer/` is the results page ([more](viewer/README.md)).
 - `contracts/` describes the JSON files that the parts pass to each other ([more](contracts/README.md)).
 - `demo/` has a saved scan result, so the results page can be shown without running a scan.
-- `demo_apps/` has two more demo apps with known holes: a clinic and a shop ([more](demo_apps/shop/README.md)). Scan them with `--repo demo_apps/<name>`.
+- `demo_apps/` has three more demo apps with known holes: a clinic, a shop ([more](demo_apps/shop/README.md)) and a B2B invoicing service (below). Scan them with `--repo demo_apps/<name>`.
 - `evaluation/` measures precision, recall and LLM cost on the demo apps (`python evaluation/score.py`; it rewrites `evaluation/results.json` and `results.md`).
 - `tests/` has the tests. They start what they need by themselves.
 - `reporter/` writes, for each red square, commands you can paste into a terminal to see the leak yourself, and a suggested one-line fix.
@@ -121,6 +121,21 @@ The scan writes these files to `output/` (Git ignores this folder):
 - `seed.json`: which user owns which object and secret
 - `results.json`: the result for each check, with the request to repeat it
 - `coverage.json`: the coverage line and the routes that were not tested
+
+## Objects that belong to a company (B2B)
+
+In a B2B app an invoice often has `client_id` or `company_id` instead of a person's `owner_id`: it belongs to a company, and colleagues of that company may share it. The code alone cannot tell "each user has their own company" from "colleagues share one", so Snitch looks at what the app put on its two test users' objects while it scans (the "company check" lines in the console):
+
+- **Different companies, and the app keeps them apart** (its list, like `GET /invoices`, shows each user only their own company's objects): another company's user must not use the object, so a missing company check is red. Fix suggestions then compare companies (`invoice.client_id != me.client_id`), never the company with the user's id.
+- **Different companies, but nothing shows the app keeps them apart** (the list shows both, or there is no list): nothing changes. Objects of different companies can be public on purpose, like jobs on a job board.
+- **The same company** (the test users are colleagues): reading each other's objects is allowed; a change the app lets a colleague make is grey (maybe meant, maybe a hole), never red, while a refusal is still green.
+
+Objects with a person owner, also through a parent (a note owned through its project's `owner_id`), are not touched by this. The demo is `demo_apps/b2b`: two holes, `FIXED=1` closes them, and `ONE_COMPANY=1` makes every sign-up join one company (then no cell may be red):
+
+```bash
+uvicorn --app-dir demo_apps/b2b app:app --port 8040
+python cli.py run --repo demo_apps/b2b --url :8040 --admin-email support@b2b.local --admin-password support-b2b-pass --output output/b2b
+```
 
 ## Tests
 

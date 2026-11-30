@@ -1325,3 +1325,33 @@ def test_ambiguous_person_fields_without_a_model(fields, models, owner) -> None:
     from extractor.parser import pick_ownership_field
 
     assert pick_ownership_field(fields, {"Thing": fields, **models}) == owner
+
+
+# --- review round 7: an empty key turns the LLM off ------------------------------------------
+def test_empty_key_in_the_environment_turns_the_llm_off(monkeypatch) -> None:
+    import inference.agent as agent
+    import reporter.fixer as fixer
+
+    dotenv = {"SNITCH_LLM_API_KEY": "key-from-dotenv", "SNITCH_LLM_MODEL": "m"}
+    monkeypatch.setattr(agent, "_read_dotenv", lambda *_a, **_k: dict(dotenv))
+    monkeypatch.setattr(fixer, "_read_dotenv", lambda *_a, **_k: dict(dotenv))
+    made: list[dict] = []
+    monkeypatch.setattr(agent, "OpenAI", lambda **kw: made.append(kw))
+    monkeypatch.setattr(fixer, "OpenAI", lambda **kw: made.append(kw))
+
+    # Not set at all: the key from .env is used (that is what .env is for).
+    monkeypatch.delenv("SNITCH_LLM_API_KEY", raising=False)
+    assert agent._lookup_setting("SNITCH_LLM_API_KEY", "OPENAI_API_KEY", dotenv=dotenv) == "key-from-dotenv"
+
+    # Set to empty: "no LLM", although .env has a key.
+    monkeypatch.setenv("SNITCH_LLM_API_KEY", "")
+    assert agent._lookup_setting("SNITCH_LLM_API_KEY", "OPENAI_API_KEY", dotenv=dotenv) is None
+    cells = agent.infer_intended_matrix(REFUND_FACTS, output_file=None)
+    assert cells and made == []  # the rules decided; no LLM client was made
+    assert fixer.FixSession(facts=REFUND_FACTS).source_label is None and made == []
+    assert fixer._resolve_llm_config()[2] is False  # the fix agent has no LLM either
+
+    # "off" does the same (PowerShell cannot set an empty variable).
+    monkeypatch.setenv("SNITCH_LLM_API_KEY", "off")
+    assert agent._lookup_setting("SNITCH_LLM_API_KEY", "OPENAI_API_KEY", dotenv=dotenv) is None
+    assert fixer._resolve_llm_config()[2] is False
