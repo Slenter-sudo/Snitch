@@ -13,14 +13,14 @@ Each app is scanned as written and again with FIXED=1 (any red cell there is a f
 |---|---|---|---|---|---|---|---|
 | main demo (target_app) | rules | 3 / 3 | 0 | - | 0.0 | 0.2 | 0 |
 | clinic (demo_apps/clinic) | rules | 2 / 2 | 0 | - | 0.0 | 0.2 | 0 |
-| shop (demo_apps/shop) | rules | 3 / 8 | 0 | POST /employees other, POST /employees owner, POST /refunds/{refund_id}/approve owner, PUT /employees/{employee_id}/salary other, PUT /employees/{employee_id}/salary owner | 0.0 | 0.4 | 0 |
+| shop (demo_apps/shop) | rules | 3 / 8 | 0 | POST /employees other, POST /employees owner, POST /refunds/{refund_id}/approve owner, PUT /employees/{employee_id}/salary other, PUT /employees/{employee_id}/salary owner | 0.0 | 0.2 | 0 |
 
 Cost uses US$0.15 / US$0.6 per 1M input / output tokens (Groq price, checked 2026-11-29); the token counts are exact.
 These are apps we wrote ourselves, so we know every hole; they are not a third-party benchmark.
 The LLM's answers vary between runs, so each llm run is listed on its own row; quote the worst run, not the best one.
 
-**llm run 1 was not measured**: the LLM could not be reached (Prescription: LLM request failed: Error code: 429 - Rate limit reached for model `openai/gpt-oss-120b` on tokens per day (TPD): Limit 200000, Used 200000, Requested 1112. Please try again in 8m0.383999999s.). Run `python evaluation/score.py` again later for its numbers.
+**llm run 1 was not measured**: the LLM could not be reached (User: LLM request failed: Error code: 429 - Rate limit reached for model `openai/gpt-oss-120b` on tokens per day (TPD): Limit 200000, Used 199822, Requested 1024. Please try again in 6m5.472s.). Run `python evaluation/score.py` again later for its numbers.
 
-**llm run 2 was not measured**: the LLM could not be reached (Invoice: LLM request failed: Error code: 429 - Rate limit reached for model `openai/gpt-oss-120b` on tokens per day (TPD): Limit 200000, Used 199999, Requested 1908. Please try again in 13m43.824s.). Run `python evaluation/score.py` again later for its numbers.
+**llm run 2 was not measured**: the LLM could not be reached (Invoice: LLM request failed: Error code: 429 - Rate limit reached for model `openai/gpt-oss-120b` on tokens per day (TPD): Limit 200000, Used 199821, Requested 1074. Please try again in 6m26.64s.). Run `python evaluation/score.py` again later for its numbers.
 
-**llm run 3 was not measured**: the LLM could not be reached (Invoice: LLM request failed: Error code: 429 - Rate limit reached for model `openai/gpt-oss-120b` on tokens per day (TPD): Limit 200000, Used 199999, Requested 1417. Please try again in 10m11.712s.). Run `python evaluation/score.py` again later for its numbers.
+**llm run 3 was not measured**: the LLM could not be reached (Invoice: LLM request failed: Error code: 429 - Rate limit reached for model `openai/gpt-oss-120b` on tokens per day (TPD): Limit 200000, Used 199821, Requested 1074. Please try again in 6m26.64s.). Run `python evaluation/score.py` again later for its numbers.

@@ -137,6 +137,10 @@ def build_repro(
         needs_user = False
     elif role == "other" or role_change:
         needs_user = True
+    elif role == "owner" and not own_tokens and not _PARAM.findall(str(result.get("route", ""))):
+        # No object in the path (e.g. POST /employees): "owner" is just a normal logged-in
+        # user there, so a brand-new user repeats it as it is.
+        needs_user = True
     elif role == "owner" and has_setup and not own_tokens:
         if _object_path(result["route"], "X") is None:
             return None

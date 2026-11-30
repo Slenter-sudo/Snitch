@@ -19,7 +19,11 @@ OWNERSHIP_FIELD_CANDIDATES = (
     "author_id",
     "creator_id",
     "created_by",
-    # the person an object belongs to, under the app's own word for that person
+)
+# The app's own word for the person an object belongs to. Only an owner when it really
+# names a person: client_id -> a Client model that is a company is NOT an owner (colleagues
+# of one company may share its invoices). See names_a_person().
+PERSON_FIELD_CANDIDATES = (
     "customer_id",
     "patient_id",
     "member_id",
@@ -29,6 +33,32 @@ OWNERSHIP_FIELD_CANDIDATES = (
     "person_id",
     "profile_id",
 )
+_USER_LIKE_FIELDS = {"email", "password", "password_hash", "hashed_password", "username", "login"}
+
+
+def names_a_person(field_name: str, models_fields: dict[str, list[str]]) -> bool:
+    """True if `<x>_id` points to a person: the app has no model called x (so it is the
+    user under another name, like customer_id in a shop), or model x looks like a user
+    (it has an email / password / username field). False for client_id -> Client(name, vat)."""
+    ref = field_name[:-3].replace("_", "").lower() if field_name.endswith("_id") else ""
+    if not ref:
+        return False
+    for model_name, fields in models_fields.items():
+        if model_name.replace("_", "").lower() == ref:
+            return bool({str(f).lower() for f in fields} & _USER_LIKE_FIELDS)
+    return True
+
+
+def pick_ownership_field(fields: list[str], models_fields: dict[str, list[str]]) -> str | None:
+    """The field that says whose object it is: a known owner name, or a person field that
+    really names a person (see names_a_person)."""
+    for candidate in OWNERSHIP_FIELD_CANDIDATES:
+        if candidate in fields:
+            return candidate
+    for candidate in PERSON_FIELD_CANDIDATES:
+        if candidate in fields and names_a_person(candidate, models_fields):
+            return candidate
+    return None
 HTTP_METHOD_ORDER = {"GET": 0, "POST": 1, "PUT": 2, "PATCH": 3, "DELETE": 4}
 IGNORED_HTTP_METHODS = {"HEAD", "OPTIONS"}
 ROUTE_DECORATOR_METHODS = {"get": "GET", "post": "POST", "put": "PUT", "patch": "PATCH", "delete": "DELETE"}
@@ -106,12 +136,10 @@ def extract_models(models: Sequence[type] | None) -> list[dict[str, Any]]:
         return []
 
     extracted: list[dict[str, Any]] = []
+    models_fields = {model_cls.__name__: _extract_model_fields(model_cls) for model_cls in models}
     for model_cls in models:
-        fields = _extract_model_fields(model_cls)
-        ownership_field = next(
-            (candidate for candidate in OWNERSHIP_FIELD_CANDIDATES if candidate in fields),
-            None,
-        )
+        fields = models_fields[model_cls.__name__]
+        ownership_field = pick_ownership_field(fields, models_fields)
         extracted.append(
             {
                 "name": model_cls.__name__,
@@ -1066,24 +1094,30 @@ class _RouterMap:
                     ))
                     self._lines[id(node.args[0])] = node.lineno
 
-        # child router -> (parent router or None for the app, include prefix, include deps)
+        # child router -> (parent router or None for an app, include prefix, include deps)
         self.parent: dict[RouterKey, tuple[RouterKey | None, str, list[str]]] = {}
+        # child router included straight into an app -> that app's file (None: an app we
+        # cannot name). In a monorepo another service's FastAPI app is not ours.
+        self.parent_app: dict[RouterKey, str | None] = {}
         # An include_router(...) whose router we cannot name (e.g. `for r in routers:
         # app.include_router(r)`): then we cannot tell which routers are unused, so all count.
-        self.unresolved_include = False
-        # (file, line, "include_router(r)") of each such call, for the warning
-        self.unresolved_where: list[tuple[str, Any, str]] = []
+        # (file, line, "include_router(r)", parent router, parent app file) of each such call
+        self.unresolved_where: list[tuple[str, Any, str, RouterKey | None, str | None]] = []
         for path, parent_expr, child_expr, prefix, deps in includes:
             child = self.resolve(path, child_expr)
+            parent_router = self.resolve(path, parent_expr)
+            parent_app = None if parent_router is not None else self.resolve_app(path, parent_expr)
             if child is None:
-                self.unresolved_include = True
-                self.unresolved_where.append(
-                    (path, self._lines.get(id(child_expr), "?"), f"include_router({ast.unparse(child_expr)})")
-                )
+                self.unresolved_where.append((
+                    path, self._lines.get(id(child_expr), "?"),
+                    f"include_router({ast.unparse(child_expr)})", parent_router, parent_app,
+                ))
                 continue
             if child in self.parent:
                 continue
-            self.parent[child] = (self.resolve(path, parent_expr), prefix, deps)
+            self.parent[child] = (parent_router, prefix, deps)
+            if parent_router is None:
+                self.parent_app[child] = parent_app
 
     def _collect_imports(
         self, path: str, tree: ast.Module
@@ -1123,17 +1157,54 @@ class _RouterMap:
                 return (src_file, expr.attr)
         return None
 
-    def is_served(self, key: RouterKey, _seen: frozenset[RouterKey] = frozenset()) -> bool:
-        """True if the router reaches the app: included into it, or into a router that is.
+    def resolve_app(self, path: str, expr: ast.AST) -> str | None:
+        """The file of the FastAPI app an expression names (app, main.app, an imported app)."""
+        if isinstance(expr, ast.Name):
+            if expr.id in self.app_vars.get(path, set()):
+                return path
+            src_file, src_name = self.imports.get(path, {}).get(expr.id, (None, None))
+            if src_file is not None and src_name is not None and src_name in self.app_vars.get(src_file, set()):
+                return src_file
+        elif isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name):
+            src_file, src_name = self.imports.get(path, {}).get(expr.value.id, (None, None))
+            if src_file is not None and src_name is None and expr.attr in self.app_vars.get(src_file, set()):
+                return src_file
+        return None
 
-        A router nobody includes is dead code: the app does not answer its routes.
-        """
-        if self.unresolved_include:
-            return True
+    def top_app(self, key: RouterKey, _seen: frozenset[RouterKey] = frozenset()) -> tuple[bool, str | None]:
+        """(included at all, file of the app the include chain ends at; None if unknown)."""
         if key in _seen or key not in self.parent:
-            return False
+            return False, None
         parent_key = self.parent[key][0]
-        return parent_key is None or self.is_served(parent_key, _seen | {key})
+        if parent_key is None:
+            return True, self.parent_app.get(key)
+        return self.top_app(parent_key, _seen | {key})
+
+    def _reaches(self, app_file: str, parent_router: RouterKey | None, parent_app: str | None) -> bool:
+        """Whether an include into (parent_router or parent_app) ends at app_file (or may)."""
+        if parent_router is not None:
+            included, top = self.top_app(parent_router)
+            return included and top in (None, app_file)
+        return parent_app in (None, app_file)
+
+    def is_served(self, key: RouterKey, app_file: str | None = None) -> bool:
+        """True if the router reaches THIS app (app_file): included into it, or into a router
+        that is. A router nobody includes is dead code, and one included into another
+        FastAPI app (a second service in a monorepo) is not this app's: both are skipped.
+        An include Snitch cannot follow keeps every router (we cannot tell which it adds).
+        """
+        if any(
+            app_file is None or self._reaches(app_file, parent_router, parent_app)
+            for _, _, _, parent_router, parent_app in self.unresolved_where
+        ):
+            return True
+        included, top = self.top_app(key)
+        return included and (app_file is None or top in (None, app_file))
+
+    def other_app(self, key: RouterKey, app_file: str) -> str | None:
+        """The file of the OTHER FastAPI app this router is included into, if any."""
+        included, top = self.top_app(key)
+        return top if included and top not in (None, app_file) else None
 
     def full(self, key: RouterKey, _seen: frozenset[RouterKey] = frozenset()) -> tuple[str, list[str]]:
         """(full prefix, dependencies) that the router adds to each of its routes."""
@@ -1176,7 +1247,8 @@ def _ast_extract_from_candidate(
 
     raw_routes: list[dict[str, Any]] = []
     request_model_names: set[str] = set()
-    skipped_routers: dict[RouterKey, list[str]] = {}  # never included: their routes, for a note
+    skipped_routers: dict[RouterKey, list[str]] = {}  # not this app's: their routes, for a note
+    app_file = os.path.abspath(candidate)  # the app being scanned (other FastAPI apps are not)
 
     def _expand_deps(deps: list[str]) -> list[str]:
         """The dependencies and, recursively, what they depend on themselves."""
@@ -1205,8 +1277,8 @@ def _ast_extract_from_candidate(
                 router_key, router_prefix, router_deps = routers.for_decorator(file_path, dec_call)
                 if routers_only and router_key is None:
                     continue
-                if router_key is not None and not routers.is_served(router_key):
-                    # A router that is never included: the app has no such route.
+                if router_key is not None and not routers.is_served(router_key, app_file):
+                    # Never included, or included into another app: not this app's route.
                     skipped_routers.setdefault(router_key, []).extend(
                         f"{m} {router_prefix + route_path}" for m in methods
                     )
@@ -1263,12 +1335,20 @@ def _ast_extract_from_candidate(
     # Say what was left out, so no route disappears without a word.
     for (router_file, router_var), skipped in skipped_routers.items():
         rel = os.path.relpath(router_file, repo_abs).replace("\\", "/")
+        other = routers.other_app((router_file, router_var), app_file)
+        why = (
+            f"belongs to another app ({os.path.relpath(other, repo_abs).replace(chr(92), '/')})"
+            if other
+            else "is never included in the app"
+        )
         print(
-            f"Note: {rel}: router `{router_var}` is never included in the app, so its "
+            f"Note: {rel}: router `{router_var}` {why}, so its "
             f"{len(skipped)} route(s) are not checked ({', '.join(skipped[:3])}"
             f"{', ...' if len(skipped) > 3 else ''})"
         )
-    for where_file, where_line, call_text in routers.unresolved_where:
+    for where_file, where_line, call_text, parent_router, parent_app in routers.unresolved_where:
+        if not routers._reaches(app_file, parent_router, parent_app):
+            continue  # another app's include: none of our business
         rel = os.path.relpath(where_file, repo_abs).replace("\\", "/")
         print(
             f"Warning: {rel}:{where_line} {call_text}: Snitch cannot tell which router this "
@@ -1307,6 +1387,12 @@ def _ast_extract_from_candidate(
             }
             for info in candidates_info
         ]
+
+    # Now that every class is known: customer_id / client_id / ... count as the owner only
+    # when they name a person (no such model, or a user-like one), not a company.
+    all_class_fields = {name: list(info["fields"]) for name, info in class_infos.items()}
+    for model in models_data:
+        model["ownership_field"] = pick_ownership_field(model["fields"], all_class_fields)
 
     routes_data: list[dict[str, Any]] = []
     for raw in raw_routes:

@@ -37,7 +37,6 @@ from oracle.verdict import verdict
 from reporter.fixer import populate_fixes
 from reporter.poc import SECRET_PLACEHOLDER, build_repro
 from provisioner.core import (
-    PERSON_ID_FIELDS,
     PlantedObject,
     object_id_from,
     same_id,
@@ -524,13 +523,18 @@ def _create_isolated_user(
     active_client: httpx.Client,
     session: Any,
     role: str,
+    need_id: bool = True,
 ) -> Any | None:
-    """Create a throw-away user for isolated write tests, returning None if creation fails."""
+    """Create a throw-away user for isolated write tests, returning None if creation fails.
+
+    need_id: a role-change test aims at the user's id, so it needs one; a write test only
+    needs the user's token (some apps' sign-up answers without an id).
+    """
     try:
         account = fresh_user(active_client, session, role=role)
     except (ProvisionError, httpx.HTTPError):
         return None
-    if account is None or account.user_id is None:
+    if account is None or (need_id and account.user_id is None):
         return None
     return account
 
@@ -778,7 +782,6 @@ def _is_role_bfla_cell(cell: dict[str, Any]) -> bool:
 _PATH_PARAM = re.compile(r"\{[^{}]+\}")
 
 _ID_OR_OWNER_FIELDS = {
-    *PERSON_ID_FIELDS,
     "id",
     "owner_id",
     "user_id",
@@ -883,8 +886,28 @@ def _plant_extra_object(
     all_cells: list[dict[str, Any]] | None,
     facts: dict[str, Any] | None,
 ) -> PlantedObject | None:
-    """Create a fresh planted object for obj_name as owner with a MARKER secret."""
-    owner_account = session.accounts.get("owner")
+    """Create a fresh planted object for obj_name with a MARKER secret.
+
+    Made by the owner. If a normal user may not create it (hiring an employee is for
+    managers only, say) and the admin is logged in, the admin makes it instead, so the
+    tests on the object (changing a salary) still run instead of turning grey.
+    """
+    for maker_role in ("owner", "admin"):
+        planted = _plant_as(obj_name, maker_role, active_client, session, all_cells, facts)
+        if planted is not None:
+            return planted
+    return None
+
+
+def _plant_as(
+    obj_name: str,
+    maker_role: str,
+    active_client: httpx.Client,
+    session: Any,
+    all_cells: list[dict[str, Any]] | None,
+    facts: dict[str, Any] | None,
+) -> PlantedObject | None:
+    owner_account = session.accounts.get(maker_role)
     if owner_account is None:
         return None
     create_route = _find_create_route_for_object(obj_name, all_cells, facts)
@@ -923,7 +946,7 @@ def _plant_extra_object(
     if obj_id is None:
         return None
     return PlantedObject(
-        object=obj_name, id=obj_id, owner_role="owner", secret=secret,
+        object=obj_name, id=obj_id, owner_role=maker_role, secret=secret,
         create_route=create_route, create_body=payload,
         create_reply=data if isinstance(data, dict) else None,
     )
@@ -933,9 +956,15 @@ def _repro_setup(planted: PlantedObject | None) -> dict[str, Any] | None:
     """How a repro script can make its own copy of the object: the create route and body.
 
     The planted secret is swapped for a placeholder (the script puts its own fresh
-    JUDGE-SECRET there), so the script never repeats the scan's MARKER.
+    JUDGE-SECRET there), so the script never repeats the scan's MARKER. None when only
+    the admin could make it: a new user in the script could not.
     """
-    if planted is None or not planted.create_route or planted.create_body is None:
+    if (
+        planted is None
+        or not planted.create_route
+        or planted.create_body is None
+        or planted.owner_role != "owner"
+    ):
         return None
     body = json.loads(json.dumps(planted.create_body).replace(planted.secret, SECRET_PLACEHOLDER))
     return {"route": planted.create_route, "body": body}
@@ -972,7 +1001,7 @@ def _execute_cell(
     target_obj = session.objects.get(cell["object"])
     owner_acc = session.accounts.get("owner")
     other_acc = session.accounts.get("other")
-    if target_obj is not None and role == "owner":
+    if target_obj is not None and role == "owner" and target_obj.owner_role == "owner":
         # The owner may see their own MARKER, so it proves nothing here. On a route without
         # an id (a list, say) the other user's MARKER is what the owner must not see.
         cell_secret = _foreign_secret(session, cell["object"], "owner")
@@ -1027,7 +1056,7 @@ def _execute_cell(
 
     # The owner's own object: its MARKER is no secret to them. A red owner cell (a normal
     # user doing a staff-only thing to their own object) must be proven by the change.
-    cell_secret = "" if role == "owner" else target_obj.secret
+    cell_secret = "" if (role == "owner" and target_obj.owner_role == "owner") else target_obj.secret
     resolved_path = _resolve_path(cell["route"], object_id=target_obj.id)
     read_route = _find_read_route(cell, all_cells, facts) if is_write_method(method) else None
     # How the object looks before the write (read twice: fields that differ between the two
@@ -1467,7 +1496,7 @@ def run_engine(
                 and not getattr(session, "injected_tokens", False)
             ):
                 # Each write gets its own throw-away user, so side effects don't leak.
-                actor = _create_isolated_user(active_client, session, "other")
+                actor = _create_isolated_user(active_client, session, "other", need_id=False)
                 if actor is None:
                     return unknown_result(cell, "could not create a throw-away user for this write")
                 cell_session = replace(cell_session, accounts={**cell_session.accounts, "other": actor})

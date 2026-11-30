@@ -1105,3 +1105,209 @@ def test_cli_checks_the_app_before_asking_the_llm(tmp_path, monkeypatch) -> None
     assert proc.returncode == 1 and "Target not reachable" in proc.stderr
     assert "Inference" not in proc.stdout  # never reached the LLM step
     assert not (tmp_path / "out" / "intended_matrix.json").exists()
+
+
+# --- review round 6: client_id of a company, sign-up without an id, monorepo -----------------
+def test_client_id_of_a_company_is_not_an_owner_but_of_a_person_it_is() -> None:
+    from extractor.parser import extract_models
+
+    class Client(BaseModel):  # a company
+        id: int
+        name: str
+        vat: str
+
+    class Invoice(BaseModel):
+        id: int
+        client_id: int
+        amount: float
+
+    assert {m["name"]: m["ownership_field"] for m in extract_models([Client, Invoice])}["Invoice"] is None
+
+    class Member(BaseModel):  # looks like a user: has an email
+        id: int
+        email: str
+
+    class Booking(BaseModel):
+        id: int
+        member_id: int
+
+    assert {m["name"]: m["ownership_field"] for m in extract_models([Member, Booking])}["Booking"] == "member_id"
+
+
+def test_static_extractor_and_rules_treat_company_client_id_as_shared(tmp_path) -> None:
+    repo = write_repo(tmp_path / "repo", {
+        "main.py": """
+            from fastapi import FastAPI, Depends, Header
+            from pydantic import BaseModel
+
+            app = FastAPI()
+
+            class Client(BaseModel):
+                id: int
+                name: str
+                vat: str
+
+            class Invoice(BaseModel):
+                id: int
+                client_id: int
+                amount: float
+
+            class Order(BaseModel):
+                id: int
+                customer_id: int
+                items: str
+
+            def get_current_user(authorization: str = Header(None)):
+                return 1
+
+            @app.get("/invoices/{invoice_id}")
+            def read_invoice(invoice_id: int, user=Depends(get_current_user)):
+                return {}
+
+            @app.get("/orders/{order_id}")
+            def read_order(order_id: int, user=Depends(get_current_user)):
+                return {}
+        """,
+    })
+    facts = extract_from_repo(str(repo), output_file=str(tmp_path / "facts.json"))
+    owners = {m["name"]: m["ownership_field"] for m in facts["models"]}
+    assert owners["Invoice"] is None  # client_id names a company (Client has no email)
+    assert owners["Order"] == "customer_id"  # no Customer model: the user under another name
+    cells = {(c["object"], c["role"]): c["intended"] for c in infer_intended_matrix_heuristic(facts)}
+    assert cells[("Invoice", "other")] == "ALLOW"  # no false red for a colleague
+    assert cells[("Order", "other")] == "DENY"
+
+
+class B2BCreds(BaseModel):
+    email: str
+    password: str
+
+
+class InvoiceIn(BaseModel):
+    amount: float
+    note: str = ""
+
+
+def b2b_app() -> FastAPI:
+    """Everyone who signs up joins company 1. Colleagues share the company's invoices.
+    Sign-up answers without an id, like many real apps."""
+    app = FastAPI()
+    users: dict[str, int] = {}
+    tokens: dict[str, str] = {}
+    invoices: dict[int, dict] = {}
+
+    def me(authorization: str | None = Header(default=None)) -> str:
+        email = tokens.get((authorization or "").removeprefix("Bearer ").strip())
+        if email is None:
+            raise HTTPException(status_code=401)
+        return email
+
+    @app.post("/signup")
+    def signup(body: B2BCreds):
+        users[body.email + ":" + body.password] = 1  # company 1
+        return {"ok": True}  # no id
+
+    @app.post("/login")
+    def login(body: B2BCreds):
+        if body.email + ":" + body.password not in users:
+            raise HTTPException(status_code=401)
+        token = secrets.token_hex(8)
+        tokens[token] = body.email
+        return {"token": token}
+
+    @app.post("/invoices")
+    def create(body: InvoiceIn, email: str = Depends(me)):
+        invoice = {"id": len(invoices) + 1, "client_id": 1, "amount": body.amount, "note": body.note}
+        invoices[invoice["id"]] = invoice
+        return invoice
+
+    @app.get("/invoices/{invoice_id}")
+    def read(invoice_id: int, email: str = Depends(me)):
+        return invoices[invoice_id]  # same company: allowed on purpose
+
+    @app.delete("/invoices/{invoice_id}")
+    def remove(invoice_id: int, email: str = Depends(me)):
+        raise HTTPException(status_code=403)  # only the finance team may delete
+
+    return app
+
+
+B2B_FACTS = {
+    "app": {"framework": "fastapi", "entry": "app.py"},
+    "models": [
+        {"name": "Client", "fields": ["id", "name", "vat"], "ownership_field": None},
+        {"name": "Invoice", "fields": ["id", "client_id", "amount", "note"], "ownership_field": None},
+    ],
+    "routes": [
+        route("/invoices", "POST", "Invoice", owner_field=None, request_model="InvoiceIn"),
+        route("/invoices/{invoice_id}", "GET", "Invoice", owner_field=None),
+        route("/invoices/{invoice_id}", "DELETE", "Invoice", owner_field=None),
+    ],
+}
+
+
+def test_colleagues_of_one_company_are_not_the_same_account_and_not_red(tmp_path) -> None:
+    cells = scan(b2b_app(), B2B_FACTS, tmp_path)  # was: "userA and userB are the same account"
+    assert not any(c["breach"] for c in cells.values())
+    assert cells[("GET", "/invoices/{invoice_id}", "other")]["status"] == "SAFE"
+
+
+def test_write_cells_work_when_sign_up_gives_no_id(tmp_path) -> None:
+    matrix = infer_intended_matrix_heuristic(B2B_FACTS)
+    for cell in matrix:
+        if cell["method"] == "DELETE":
+            cell["intended"] = "ALLOW" if cell["role"] == "admin" else "DENY"  # finance team only
+    cells = scan(b2b_app(), B2B_FACTS, tmp_path, matrix=validate_intended_matrix(matrix, facts=B2B_FACTS))
+    delete_other = cells[("DELETE", "/invoices/{invoice_id}", "other")]
+    # Was grey: "could not create a throw-away user" (the sign-up answer had no id).
+    assert delete_other["status"] == "SAFE" and delete_other["http_status"] == 403
+
+
+def test_another_service_in_a_monorepo_is_not_scanned(tmp_path, capsys) -> None:
+    repo = write_repo(tmp_path / "repo", {
+        "app/main.py": """
+            from fastapi import FastAPI
+            from routers import orders
+
+            app = FastAPI()
+
+            @app.get("/health")
+            def health():
+                return {}
+
+            app.include_router(orders.router)
+        """,
+        "routers/__init__.py": "",
+        "routers/orders.py": """
+            from fastapi import APIRouter
+            router = APIRouter(prefix="/orders")
+
+            @router.get("/{order_id}")
+            def read_order(order_id: int):
+                return {}
+        """,
+        "billing_service/__init__.py": "",
+        "billing_service/main.py": """
+            from fastapi import FastAPI
+            from billing_service.routers import invoices
+
+            billing = FastAPI()
+            billing.include_router(invoices.router)
+            for extra in []:
+                billing.include_router(extra)  # an include we cannot follow: still not ours
+        """,
+        "billing_service/routers/__init__.py": "",
+        "billing_service/routers/invoices.py": """
+            from fastapi import APIRouter
+            router = APIRouter(prefix="/invoices")
+
+            @router.get("/{invoice_id}")
+            def read_invoice(invoice_id: int):
+                return {}
+        """,
+    })
+    facts = extract_from_repo(str(repo), output_file=str(tmp_path / "facts.json"))
+    assert set(facts_by_route(facts)) == {("GET", "/health"), ("GET", "/orders/{order_id}")}
+    out = capsys.readouterr().out
+    assert "belongs to another app (billing_service/main.py)" in out
+    assert "include_router(extra)" not in out  # the other app's include is not our warning

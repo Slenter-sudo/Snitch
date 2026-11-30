@@ -93,3 +93,21 @@ def test_approving_your_own_refund_gets_a_run_it_yourself_script(shop, tmp_path,
     bash = approve["poc"]["repro"]["bash"]
     assert '-X POST "$BASE/refunds"' in bash and '"$BASE/refunds/$ID/approve"' in bash
     assert "MARKER-" not in bash
+
+
+def test_fixed_shop_salary_row_is_green_not_grey(shop, tmp_path, monkeypatch):
+    """FIXED=1: a customer may not hire, so the manager makes the employee the salary test needs."""
+    monkeypatch.setenv("FIXED", "1")
+    cells = {(r["method"], r["route"], r["role"]): r for r in _scan(shop, tmp_path, _llm_like_matrix)}
+    for role in ("owner", "other"):
+        salary = cells[("PUT", "/employees/{employee_id}/salary", role)]
+        assert salary["status"] == "SAFE" and salary["http_status"] == 403, (role, salary)
+    assert cells[("PUT", "/employees/{employee_id}/salary", "admin")]["status"] == "SAFE"
+
+
+def test_owner_hiring_gets_a_run_it_yourself_script(shop, tmp_path, monkeypatch):
+    monkeypatch.delenv("FIXED", raising=False)
+    hire = next(r for r in _scan(shop, tmp_path, _llm_like_matrix)
+                if (r["method"], r["route"], r["role"]) == ("POST", "/employees", "owner"))
+    assert hire["breach"] and "repro" in hire["poc"]
+    assert '-X POST "$BASE/employees"' in hire["poc"]["repro"]["bash"]

@@ -6,6 +6,8 @@ from typing import Any
 
 from openai import OpenAI
 
+from extractor.parser import names_a_person, pick_ownership_field
+
 ROLES = ("owner", "other", "admin", "anon")
 VALID_INTENDED = {"ALLOW", "DENY"}
 VALID_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE"}
@@ -28,16 +30,8 @@ DIRECT_OWNERSHIP_CANDIDATES = (
     "user_id",
     "tenant_id",
     *AUTHOR_OWNERSHIP_FIELDS,
-    # the person an object belongs to, under the app's own word for that person
-    "customer_id",
-    "patient_id",
-    "member_id",
-    "client_id",
-    "account_id",
-    "buyer_id",
-    "person_id",
-    "profile_id",
 )
+# customer_id, client_id, ...: an owner only when it names a person (extractor.parser).
 
 _ENV_PATH = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -227,6 +221,7 @@ def _resolve_model_ownership(
     ownership_fields: dict[str, str | None] = {}
     ownership_parents: dict[str, str] = {}
     slug_to_model: dict[str, str] = {}
+    models_fields = {str(m["name"]): list(m.get("fields") or []) for m in raw_models}
 
     for m in raw_models:
         name = str(m["name"])
@@ -244,6 +239,8 @@ def _resolve_model_ownership(
                 if candidate in fields:
                     direct = candidate
                     break
+            else:
+                direct = pick_ownership_field(list(fields), models_fields)
         ownership_fields[name] = direct
 
     # Propagate ownership through parent foreign keys (e.g. project_id -> Project.owner_id).
@@ -522,8 +519,7 @@ def _has_person_reference(facts: dict[str, Any], object_name: str) -> bool:
     field is not one of the owner names Snitch knows. project_id (a Project model) does not count.
     """
     models = [m for m in facts.get("models", []) if isinstance(m, dict) and m.get("name")]
-    model_slugs = {_slugify(str(m["name"])) for m in models}
-    person_slugs = {"user", "account", "customer", "patient", "member", "client", "person"}
+    models_fields = {str(m["name"]): list(m.get("fields") or []) for m in models}
     for model in models:
         if model["name"] != object_name:
             continue
@@ -531,8 +527,9 @@ def _has_person_reference(facts: dict[str, Any], object_name: str) -> bool:
             text = str(field_name)
             if not text.endswith("_id") or len(text) <= 3:
                 continue
-            ref = _slugify(text[:-3])
-            if ref in person_slugs or ref not in model_slugs:
+            # No model of that name (customer_id in a shop), or a user-like one: a person.
+            # client_id -> Client(name, vat), a company, is not.
+            if names_a_person(text, models_fields):
                 return True
     return False
 

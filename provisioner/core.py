@@ -35,14 +35,10 @@ import httpx
 WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 TOKEN_KEYS = ("token", "access_token")
 EMAIL_DOMAIN = "snitch.test"
-# Fields that name the person an object belongs to (owner_id, customer_id, patient_id, ...).
-PERSON_ID_FIELDS = (
-    "owner_id", "user_id", "author_id", "creator_id", "created_by",
-    "customer_id", "patient_id", "member_id", "client_id", "account_id",
-    "buyer_id", "person_id", "profile_id",
-)
+# The only fields of a created object that surely hold the CALLER's user id. customer_id,
+# client_id, ... may name a company that several users share, so they never count here.
+USER_ID_FIELDS = ("owner_id", "user_id")
 _ID_OR_OWNER_FIELDS = {
-    *PERSON_ID_FIELDS,
     "id",
     "owner_id",
     "user_id",
@@ -575,7 +571,7 @@ def plant_object(
     if object_id is None:
         raise ProvisionError(f"{label}: reply has no usable 'id' (a number or a string like a UUID)")
     if owner.user_id is None and isinstance(data, dict):
-        for field_name in PERSON_ID_FIELDS:
+        for field_name in USER_ID_FIELDS:
             raw_uid = object_id_from(data.get(field_name))
             if raw_uid is not None:
                 owner.user_id = raw_uid
