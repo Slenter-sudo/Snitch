@@ -93,7 +93,7 @@ The three possible statuses:
 
 Note that status and http_status are two different things. Status is our verdict. http_status is only the raw number from the server.
 
-The proof (poc) has three parts:
+The proof (poc) has four parts:
 - curl: a command that repeats the request. Use <token> as a placeholder and never put a real token here.
 - response: what the server answered, with the planted secret visible
 - fix: a one-line suggestion for fixing the problem, filled in for red cells after all cells are tested (from the fix LLM, or from built-in hints without a key). Empty for other cells.

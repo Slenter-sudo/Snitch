@@ -28,6 +28,15 @@ DIRECT_OWNERSHIP_CANDIDATES = (
     "user_id",
     "tenant_id",
     *AUTHOR_OWNERSHIP_FIELDS,
+    # the person an object belongs to, under the app's own word for that person
+    "customer_id",
+    "patient_id",
+    "member_id",
+    "client_id",
+    "account_id",
+    "buyer_id",
+    "person_id",
+    "profile_id",
 )
 
 _ENV_PATH = os.path.join(

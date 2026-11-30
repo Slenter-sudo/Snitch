@@ -736,6 +736,9 @@ def test_build_cells_from_facts_builds_routes_from_facts_json() -> None:
         ("Invoice", "DELETE", "admin", "ALLOW"),
         ("User", "PUT", "other", "DENY"),
         ("User", "PUT", "admin", "ALLOW"),
+        ("User", "GET", "other", "DENY"),  # GET /admin/users
+        ("User", "GET", "admin", "ALLOW"),
+        ("User", "GET", "anon", "DENY"),
     ]
 
     custom_facts = {

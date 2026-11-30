@@ -35,7 +35,14 @@ import httpx
 WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 TOKEN_KEYS = ("token", "access_token")
 EMAIL_DOMAIN = "snitch.test"
+# Fields that name the person an object belongs to (owner_id, customer_id, patient_id, ...).
+PERSON_ID_FIELDS = (
+    "owner_id", "user_id", "author_id", "creator_id", "created_by",
+    "customer_id", "patient_id", "member_id", "client_id", "account_id",
+    "buyer_id", "person_id", "profile_id",
+)
 _ID_OR_OWNER_FIELDS = {
+    *PERSON_ID_FIELDS,
     "id",
     "owner_id",
     "user_id",
@@ -71,7 +78,7 @@ class Account:
     email: str
     password: str = field(repr=False)
     token: str = field(repr=False)
-    user_id: int | None = None
+    user_id: ObjectId | None = None
 
     @property
     def headers(self) -> dict[str, str]:
@@ -81,7 +88,7 @@ class Account:
 @dataclass
 class PlantedObject:
     object: str
-    id: int
+    id: ObjectId  # a number or a string (UUID), exactly as the app gave it
     owner_role: str
     secret: str
     create_route: str | None = None  # how it was made, so a repro script can make its own
@@ -133,6 +140,29 @@ def new_marker() -> str:
 def new_probe() -> str:
     """A unique word a write test puts into an object, to check later that it changed."""
     return f"PROBE-{uuid.uuid4().hex[:6]}"
+
+
+ObjectId = int | str
+_ID_TEXT = re.compile(r"^[A-Za-z0-9_.:~-]{1,200}$")  # 42, a UUID, a slug, "inv_9f2c"; nothing path-breaking
+
+
+def object_id_from(value: Any) -> ObjectId | None:
+    """An object id as the app gave it: a number, or a string like a UUID. None if unusable.
+
+    Kept in its own type, so it goes back into paths and comparisons exactly as the app sent it.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and _ID_TEXT.match(value.strip()):
+        return value.strip()
+    return None
+
+
+def same_id(a: Any, b: Any) -> bool:
+    """42 and "42" are the same id (apps are not always consistent about it)."""
+    return a is not None and b is not None and str(a) == str(b)
 
 
 def _fail(what: str, response: httpx.Response) -> ProvisionError:
@@ -215,6 +245,11 @@ def parse_tokens(raw_tokens: dict[str, str] | Iterable[str] | str) -> dict[str, 
         raise ProvisionError(
             "provide both userA (owner) and userB (other) tokens, e.g. --tokens userA=xxx userB=yyy"
         )
+    if parsed["owner"] == parsed["other"]:
+        raise ProvisionError(
+            "userA and userB have the same token: give two different users, "
+            "or every 'other' cell would be the owner reading their own data"
+        )
     return parsed
 
 
@@ -278,8 +313,8 @@ def signup_and_login(client: httpx.Client, role: str, run_id: str, label: str | 
         raise _fail(f"signup for {role}", response)
     # The user id is nice to have (BFLA cells target it), so a reply without it is not fatal.
     try:
-        user_id = int(response.json()["id"])
-    except (ValueError, KeyError, TypeError):
+        user_id = object_id_from(response.json().get("id"))
+    except (ValueError, AttributeError):
         user_id = None
 
     account = login(client, email, password, role)
@@ -536,19 +571,15 @@ def plant_object(
         raise ProvisionError(
             f"the planted {object_name.lower()} does not echo its secret; cannot verify planting"
         )
-    try:
-        object_id = int(data["id"])
-    except (KeyError, TypeError, ValueError) as exc:
-        raise ProvisionError(f"{label}: reply has no usable 'id'") from exc
+    object_id = object_id_from(data.get("id")) if isinstance(data, dict) else None
+    if object_id is None:
+        raise ProvisionError(f"{label}: reply has no usable 'id' (a number or a string like a UUID)")
     if owner.user_id is None and isinstance(data, dict):
-        for field_name in ("owner_id", "user_id", "author_id", "creator_id", "created_by"):
-            raw_uid = data.get(field_name)
+        for field_name in PERSON_ID_FIELDS:
+            raw_uid = object_id_from(data.get(field_name))
             if raw_uid is not None:
-                try:
-                    owner.user_id = int(raw_uid)
-                    break
-                except (TypeError, ValueError):
-                    pass
+                owner.user_id = raw_uid
+                break
     return PlantedObject(
         object=object_name, id=object_id, owner_role=owner.role, secret=secret,
         create_route=route, create_body=body,
@@ -582,11 +613,6 @@ def provision(
 
     parsed_tokens = resolve_tokens(tokens=tokens, tokens_file=tokens_file)
     if parsed_tokens is not None:
-        if parsed_tokens["owner"] == parsed_tokens["other"]:
-            raise ProvisionError(
-                "userA and userB have the same token: give two different users, "
-                "or every 'other' cell would be the owner reading their own data"
-            )
         session = Session(run_id=run_id or new_run_id(), injected_tokens=True)
         session.accounts["owner"] = Account(
             role="owner",
@@ -670,7 +696,7 @@ def provision(
 
     owner_id = session.accounts["owner"].user_id
     other_id = session.accounts["other"].user_id
-    if owner_id is not None and owner_id == other_id:
+    if same_id(owner_id, other_id):
         # Two tokens of ONE account (e.g. two logins of the same user): "other" would read
         # "the owner's" object, which is its own, and every such cell would be a false red.
         raise ProvisionError(

@@ -931,3 +931,177 @@ def test_two_tokens_of_one_account_are_refused(tmp_path) -> None:
         (third,) = _tokens_for(client, "b@x.test", 1)
         results = _scan_with_tokens(client, tmp_path, first, third)
         assert not any(r["breach"] for r in results)  # two real users: no false red
+
+
+# --- review round 5: UUIDs, routers outside the app folder, app-wide deps, pre-checks ------------
+def uuid_notes_app() -> FastAPI:
+    """Notes with UUID ids; GET /notes/{id} has no owner check."""
+    import uuid
+
+    app, current_user = base_app()
+    notes: dict[str, dict] = {}
+
+    class NoteIn(BaseModel):
+        text: str
+
+    @app.post("/notes")
+    def create(body: NoteIn, uid: int = Depends(current_user)):
+        note = {"id": str(uuid.uuid4()), "owner_id": uid, "text": body.text}
+        notes[note["id"]] = note
+        return note
+
+    @app.get("/notes/{note_id}")
+    def read(note_id: str, uid: int = Depends(current_user)):
+        if note_id not in notes:
+            raise HTTPException(status_code=404)
+        return notes[note_id]  # hole
+
+    return app
+
+
+def test_uuid_ids_are_tested_not_grey(tmp_path) -> None:
+    facts = {
+        "app": {"framework": "fastapi", "entry": "app.py"},
+        "models": [{"name": "Note", "fields": ["id", "owner_id", "text"], "ownership_field": "owner_id"}],
+        "routes": [route("/notes", "POST", "Note", request_model="NoteIn"), route("/notes/{note_id}", "GET", "Note")],
+    }
+    cells = scan(uuid_notes_app(), facts, tmp_path)
+    assert cells[("GET", "/notes/{note_id}", "other")]["status"] == "BREACH"  # was grey
+    assert cells[("GET", "/notes/{note_id}", "owner")]["status"] == "SAFE"
+    seed = json.loads((tmp_path / "seed.json").read_text(encoding="utf-8"))
+    assert all(isinstance(s["id"], str) and len(s["id"]) == 36 for s in seed)
+
+
+def test_routers_next_to_the_app_folder_and_app_wide_deps(tmp_path, capsys) -> None:
+    repo = write_repo(tmp_path / "repo", {
+        "app/main.py": """
+            from fastapi import FastAPI, Depends, Header, HTTPException
+            from routers import orders
+
+            def get_current_user(authorization: str = Header(None)):
+                if not authorization:
+                    raise HTTPException(401)
+                return 1
+
+            app = FastAPI(dependencies=[Depends(get_current_user)])
+
+            @app.get("/health")
+            def health():
+                return {}
+
+            app.include_router(orders.router)
+        """,
+        "routers/__init__.py": "",
+        "routers/orders.py": """
+            from fastapi import APIRouter
+            router = APIRouter(prefix="/orders")
+
+            @router.get("/{order_id}")
+            def read_order(order_id: int):
+                return {}
+        """,
+        "routers/old.py": """
+            from fastapi import APIRouter
+            router = APIRouter(prefix="/old")
+
+            @router.delete("/everything")
+            def wipe():
+                return {}
+        """,
+    })
+    facts = extract_from_repo(str(repo), output_file=str(tmp_path / "facts.json"))
+    routes = facts_by_route(facts)
+    assert ("GET", "/orders/{order_id}") in routes  # routers/ sits next to app/, not inside it
+    for key in (("GET", "/orders/{order_id}"), ("GET", "/health")):
+        assert routes[key]["requires_auth"] is True and "get_current_user" in routes[key]["guards"]
+    assert ("DELETE", "/old/everything") not in routes
+    out = capsys.readouterr().out
+    assert "routers/old.py" in out and "never included" in out and "DELETE /old/everything" in out
+
+
+def test_unknown_include_is_reported(tmp_path, capsys) -> None:
+    repo = write_repo(tmp_path / "repo", {
+        "main.py": """
+            from fastapi import FastAPI, APIRouter
+            app = FastAPI()
+            a = APIRouter(prefix="/a")
+
+            @a.get("/one")
+            def one():
+                return {}
+
+            for r in [a]:
+                app.include_router(r)
+        """,
+    })
+    extract_from_repo(str(repo), output_file=str(tmp_path / "facts.json"))
+    out = capsys.readouterr().out
+    assert "Warning: main.py:" in out and "include_router(r)" in out
+
+
+def test_customer_id_is_an_owner_field() -> None:
+    from extractor.parser import extract_models
+
+    class Order(BaseModel):
+        id: int
+        customer_id: int
+
+    assert extract_models([Order])[0]["ownership_field"] == "customer_id"
+
+
+def test_green_allow_cell_never_says_secret_found(tmp_path) -> None:
+    cells = scan(refunds_app(True), REFUND_FACTS, tmp_path)
+    owner_read = cells[("GET", "/refunds/{refund_id}", "owner")]
+    assert owner_read["status"] == "SAFE" and owner_read["secret_found"] is False
+
+
+def staff_create_app(fixed: bool) -> FastAPI:
+    """POST /employees: only managers should hire (no id in the path)."""
+    app, current_user = base_app()
+    staff: dict[int, dict] = {}
+
+    class EmployeeIn(BaseModel):
+        name: str
+
+    @app.post("/employees")
+    def hire(body: EmployeeIn, uid: int = Depends(current_user)):
+        if fixed:
+            raise HTTPException(status_code=403)
+        employee = {"id": len(staff) + 1, "name": body.name}
+        staff[employee["id"]] = employee
+        return employee
+
+    return app
+
+
+def test_staff_only_create_is_red_when_a_new_object_comes_back(tmp_path) -> None:
+    facts = {
+        "app": {"framework": "fastapi", "entry": "app.py"},
+        "models": [{"name": "Employee", "fields": ["id", "name"], "ownership_field": None}],
+        "routes": [route("/employees", "POST", "Employee", owner_field=None, request_model="EmployeeIn")],
+    }
+    matrix = infer_intended_matrix_heuristic(facts)
+    for cell in matrix:
+        cell["intended"] = "ALLOW" if cell["role"] == "admin" else "DENY"
+    matrix = validate_intended_matrix(matrix, facts=facts)
+    cells = scan(staff_create_app(fixed=False), facts, tmp_path, matrix=matrix)
+    assert cells[("POST", "/employees", "other")]["status"] == "BREACH"  # was always grey
+    cells = scan(staff_create_app(fixed=True), facts, tmp_path, matrix=matrix)
+    assert cells[("POST", "/employees", "other")]["status"] == "SAFE"
+
+
+def test_cli_checks_the_app_before_asking_the_llm(tmp_path, monkeypatch) -> None:
+    """A wrong --url fails before inference, so it costs no LLM tokens."""
+    import subprocess
+    import sys
+
+    root = Path(__file__).resolve().parent.parent
+    proc = subprocess.run(
+        [sys.executable, "cli.py", "run", "--repo", ".", "--url", "http://127.0.0.1:59995",
+         "--no-live", "--output", str(tmp_path / "out")],
+        cwd=root, capture_output=True, text=True, timeout=60,
+        env={**__import__("os").environ, "SNITCH_LLM_API_KEY": "would-be-used", "SNITCH_IGNORE_DOTENV": "1"},
+    )
+    assert proc.returncode == 1 and "Target not reachable" in proc.stderr
+    assert "Inference" not in proc.stdout  # never reached the LLM step
+    assert not (tmp_path / "out" / "intended_matrix.json").exists()

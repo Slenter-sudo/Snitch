@@ -14,6 +14,7 @@ from typing import Any
 from openai import OpenAI
 
 import inference.agent as llm_agent  # shares the 429 waiting with inference
+from extractor.parser import _name_words, is_auth_guard_name
 
 DEFAULT_FIX_MODEL = "gpt-4o"
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -238,7 +239,8 @@ def _inspect_route_ast(route_code: str, object_name: str) -> tuple[str, str]:
     for arg, default in zip(pos_args, defaults):
         if isinstance(default, ast.Call) and _ast_call_name(default.func) in ("Depends", "Security"):
             dep_name = _ast_call_name(default.args[0]) if default.args else ""
-            if "user" in dep_name.lower() or "auth" in dep_name.lower() or "user" in arg.arg.lower():
+            # me = Depends(current_account), user = Depends(get_current_user), ...
+            if is_auth_guard_name(dep_name) or "user" in arg.arg.lower():
                 user_var = arg.arg
                 break
     if user_var == default_user:
@@ -293,6 +295,27 @@ def _lookup_ownership_metadata(
     return ownership_field, ownership_parent, guards
 
 
+_ADMIN_WORDS = {"admin", "admins", "superuser", "staff", "manager", "managers", "moderator"}
+
+
+def _is_admin_guard(guard: str) -> bool:
+    """require_admin, staff_only, require_role('admin'): a guard for staff, not just a login."""
+    return bool(set(_name_words(guard.split("(", 1)[0])) & _ADMIN_WORDS) or "'admin'" in guard
+
+
+def _app_guard(facts: dict[str, Any] | None, *, admin: bool) -> str | None:
+    """The guard the app's routes use most: its staff check (admin=True) or its login check."""
+    counts: dict[str, int] = {}
+    for entry in (facts or {}).get("routes") or []:
+        for guard in (entry.get("guards") or []) if isinstance(entry, dict) else []:
+            guard = str(guard)
+            if not is_auth_guard_name(guard) and not _is_admin_guard(guard):
+                continue
+            if _is_admin_guard(guard) == admin:
+                counts[guard] = counts.get(guard, 0) + 1
+    return max(counts, key=lambda g: (counts[g], -len(g))) if counts else None
+
+
 def suggest_fix_heuristic(
     result: dict[str, Any],
     facts: dict[str, Any] | None = None,
@@ -314,12 +337,18 @@ def suggest_fix_heuristic(
     user_var, obj_var = _inspect_route_ast(route_code or "", obj_name)
 
     if role == "anon":
+        # The app's own login check: this route's, or the one the app's other routes use.
         auth_guard = next(
-            (g for g in guards if "user" in g.lower() or "auth" in g.lower()),
-            "get_current_user",
-        )
+            (g for g in guards if is_auth_guard_name(g) and not _is_admin_guard(g)), None
+        ) or _app_guard(facts, admin=False)
+        if auth_guard:
+            return _normalize_one_line_fix(
+                f"Require a login, e.g. add a parameter {user_var}=Depends({auth_guard}) "
+                "(the login check the app already uses) so requests without one get HTTP 401."
+            )
         return _normalize_one_line_fix(
-            f"Require authentication, e.g. add Depends({auth_guard}) to reject unauthenticated requests with HTTP 401."
+            "Require a login: add the app's login dependency to this route so requests "
+            "without one get HTTP 401."
         )
 
     is_role_or_admin_bfla = (
@@ -332,10 +361,13 @@ def suggest_fix_heuristic(
     if is_role_or_admin_bfla or role == "owner":
         # An "owner" red cell means a normal user did a staff-only thing to their OWN object
         # (e.g. approving their own refund): an owner check would let it through, a role check won't.
-        admin_guard = next((g for g in guards if "admin" in g.lower()), "require_admin")
+        admin_guard = next((g for g in guards if _is_admin_guard(g)), None) or _app_guard(
+            facts, admin=True
+        )
+        also = f" (or Depends({admin_guard}), which the app already has)" if admin_guard else ""
         return _normalize_one_line_fix(
             f'Require admin role, e.g. if {user_var}.role != "admin": '
-            f'raise HTTPException(status_code=403, detail="Admins only") (or Depends({admin_guard})).'
+            f'raise HTTPException(status_code=403, detail="Admins only"){also}.'
         )
 
     if ownership_field:

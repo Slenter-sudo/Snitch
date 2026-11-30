@@ -1,11 +1,10 @@
 """A shop API with holes placed where Snitch's built-in rules are (mostly) blind.
 
-The built-in rules only know owner_id / user_id / tenant_id as "whose is it", only treat
-routes with "admin" in them as admin-only, and let the owner do anything with their own
-object. Holes 1, 2 and 4 hide in those gaps; the rules catch hole 3, because a receipt
-has user_id and so stays private even on a route that asks for no login.
+The built-in rules only treat routes with "admin" in them as admin-only, and let the owner
+do anything with their own object. Holes 2, 4 and 5 hide in those gaps (only the LLM sees
+them); the rules catch holes 1 and 3 (customer_id and user_id name the owner).
 
-  1. GET  /orders/{order_id}            owner field is `customer_id` (unknown to the rules):
+  1. GET  /orders/{order_id}            owner field is `customer_id`:
                                         any customer can read anyone's order.
   2. PUT  /employees/{employee_id}/salary  a manager-only action with no "admin" in its name:
                                         any logged-in user can change a salary.
@@ -13,10 +12,12 @@ has user_id and so stays private even on a route that asks for no login.
                                         read a customer's receipt.
   4. POST /refunds/{refund_id}/approve  the customer can approve their own refund
                                         (should be staff only; the refund has user_id).
+  5. POST /employees                    a manager-only action without an id in the path:
+                                        any logged-in user can hire an employee.
 
 Control (done right): GET /refunds/{refund_id} checks the owner.
 
-Run with FIXED=1 and all four holes are closed: Snitch should then find 0 breaches.
+Run with FIXED=1 and all five holes are closed: Snitch should then find 0 breaches.
 """
 
 import os
@@ -77,7 +78,7 @@ MANAGER_PASSWORD = "manager-shop-pass"  # demo only, never reuse anywhere real
 
 
 def is_fixed() -> bool:
-    """True when FIXED=1: the four holes are closed."""
+    """True when FIXED=1: the five holes are closed."""
     return os.environ.get("FIXED", "").strip().lower() in ("1", "true", "yes", "on")
 
 
@@ -182,6 +183,9 @@ def get_order(order_id: int, me: Account = Depends(current_account)) -> Order:
 # 2. employees: a manager-only action, but nothing says "admin"
 @app.post("/employees")
 def hire(body: EmployeeIn, me: Account = Depends(current_account)) -> Employee:
+    # hole 5: any customer can hire (unless FIXED)
+    if is_fixed() and me.role != "admin":
+        raise HTTPException(status_code=403, detail="Managers only")
     employee = Employee(id=_new_id("employee"), name=body.name, salary=body.salary)
     EMPLOYEES[employee.id] = employee
     return employee

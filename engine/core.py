@@ -35,15 +35,19 @@ from inference.agent import (
 )
 from oracle.verdict import verdict
 from reporter.fixer import populate_fixes
-from reporter.poc import build_repro
+from reporter.poc import SECRET_PLACEHOLDER, build_repro
 from provisioner.core import (
+    PERSON_ID_FIELDS,
     PlantedObject,
+    object_id_from,
+    same_id,
     ProvisionError,
     fresh_user,
     login,
     new_marker,
     new_probe,
     provision,
+    resolve_tokens,
     send_fixing_types,
     write_seed_json,
 )
@@ -382,10 +386,10 @@ def evaluate_cell(
     if authenticated is None:
         authenticated = cell.get("role") != "anon"
 
-    secret_found = bool(
-        response_body
-        and ((secret and secret in response_body) or (leak_secret and leak_secret in response_body))
-    )
+    # Only a secret the caller must NOT see counts. On an ALLOW cell the target's MARKER is
+    # something the caller may see, so only another user's MARKER (leak_secret) counts there.
+    must_not_see = [leak_secret] if intended == "ALLOW" else [secret, leak_secret]
+    secret_found = bool(response_body) and any(s and s in response_body for s in must_not_see)
     status = verdict(
         response={"status": http_status, "body": response_body},
         secret=secret,
@@ -462,12 +466,38 @@ def _open_target_session(
             network_client.close()
             raise
 
+    raise _unreachable(normalized_url, repo_path)
+
+
+def _unreachable(normalized_url: str, repo_path: str | None) -> ProvisionError:
     port = urlsplit(normalized_url).port or 8000
     hint = "start the app there first"
     if repo_path is None or os.path.abspath(repo_path) == REPO_ROOT:
         # Scanning Snitch's own folder means the demo app, so name its start command.
         hint = f"start the demo app with: uvicorn target_app.main:app --host 127.0.0.1 --port {port}"
-    raise ProvisionError(f"Target not reachable at {normalized_url}, {hint}")
+    return ProvisionError(f"Target not reachable at {normalized_url}, {hint}")
+
+
+def preflight(
+    base_url: str,
+    tokens: dict[str, str] | Iterable[str] | str | None = None,
+    tokens_file: str | os.PathLike[str] | None = None,
+    repo_path: str | None = None,
+) -> None:
+    """Cheap checks before anything slow or paid (like the LLM): the app answers at all,
+    and the tokens given (if any) are well formed. Raises ProvisionError."""
+    resolve_tokens(tokens=tokens, tokens_file=tokens_file)  # format, both users, not the same
+    normalized_url = _normalize_base_url(base_url)
+    for candidate_url in _candidate_urls(normalized_url):
+        try:
+            with httpx.Client(base_url=candidate_url, timeout=5) as probe_client:
+                probe_client.get("/")  # any HTTP answer (even 404) means the app is there
+            return
+        except httpx.ConnectError:
+            continue
+        except httpx.HTTPError:
+            return  # it answered something (a timeout on "/" is not "nothing is there")
+    raise _unreachable(normalized_url, repo_path)
 
 
 def _build_curl_cmd(
@@ -505,10 +535,10 @@ def _create_isolated_user(
     return account
 
 
-def _extract_role_from_user_payload(data: Any, target_id: int) -> str | None:
+def _extract_role_from_user_payload(data: Any, target_id: Any) -> str | None:
     """Extract target_id's role from a user dict, a list of user dicts, or a wrapper dict."""
     if isinstance(data, dict):
-        if "role" in data and data.get("id") in (None, target_id):
+        if "role" in data and (data.get("id") is None or same_id(data.get("id"), target_id)):
             role_val = data.get("role")
             return role_val if isinstance(role_val, str) else None
         for val in data.values():
@@ -518,7 +548,7 @@ def _extract_role_from_user_payload(data: Any, target_id: int) -> str | None:
                     return found
     elif isinstance(data, list):
         for item in data:
-            if isinstance(item, dict) and item.get("id") == target_id and "role" in item:
+            if isinstance(item, dict) and same_id(item.get("id"), target_id) and "role" in item:
                 role_val = item.get("role")
                 return role_val if isinstance(role_val, str) else None
     return None
@@ -592,7 +622,7 @@ def _verify_role_change_via_get(
     cell: dict[str, Any],
     session: Any,
     target: Any,
-    target_id: int,
+    target_id: Any,
     normalized_url: str,
     active_client: httpx.Client,
     all_cells: list[dict[str, Any]] | None = None,
@@ -748,6 +778,7 @@ def _is_role_bfla_cell(cell: dict[str, Any]) -> bool:
 _PATH_PARAM = re.compile(r"\{[^{}]+\}")
 
 _ID_OR_OWNER_FIELDS = {
+    *PERSON_ID_FIELDS,
     "id",
     "owner_id",
     "user_id",
@@ -886,8 +917,10 @@ def _plant_extra_object(
         return None
     try:
         data = resp.json()
-        obj_id = int(data["id"])
-    except (ValueError, KeyError, TypeError):
+    except ValueError:
+        return None
+    obj_id = object_id_from(data.get("id")) if isinstance(data, dict) else None
+    if obj_id is None:
         return None
     return PlantedObject(
         object=obj_name, id=obj_id, owner_role="owner", secret=secret,
@@ -899,11 +932,12 @@ def _plant_extra_object(
 def _repro_setup(planted: PlantedObject | None) -> dict[str, Any] | None:
     """How a repro script can make its own copy of the object: the create route and body.
 
-    The planted secret is swapped for a plain word, so the script never repeats it.
+    The planted secret is swapped for a placeholder (the script puts its own fresh
+    JUDGE-SECRET there), so the script never repeats the scan's MARKER.
     """
     if planted is None or not planted.create_route or planted.create_body is None:
         return None
-    body = json.loads(json.dumps(planted.create_body).replace(planted.secret, "judge-demo"))
+    body = json.loads(json.dumps(planted.create_body).replace(planted.secret, SECRET_PLACEHOLDER))
     return {"route": planted.create_route, "body": body}
 
 
@@ -955,7 +989,10 @@ def _execute_cell(
     user_or_token = None if role == "anon" else session.accounts.get(role)
 
     if not has_path_params:
-        payload = _build_write_payload(cell, facts=facts)
+        # A unique word in the text fields: if the answer is a NEW object (with an id) that
+        # holds it, the create really happened (e.g. a normal user hiring an employee).
+        create_probe = new_probe()
+        payload = _build_write_payload(cell, facts=facts, secret=create_probe)
         resolved_path = _resolve_path(cell["route"])
         # If the app answers 422 "wrong type" for our guessed body, fix those fields and resend.
         resp, payload = send_fixing_types(
@@ -970,10 +1007,11 @@ def _execute_cell(
             _status_and_body,
             payload,
             amount=1,
+            text=create_probe,
         )
-        object_changed: bool | None = (
-            None if (is_write_method(method) and resp["status"] in (200, 201, 204)) else False
-        )
+        object_changed: bool | None = False
+        if is_write_method(method) and resp["status"] in (200, 201, 204):
+            object_changed = _created_new_object(method, resp, create_probe)
         curl_cmd = _build_curl_cmd(
             normalized_url,
             resolved_path,
@@ -1064,6 +1102,18 @@ def _find_read_route(
         if method == "GET" and obj == cell.get("object") and len(_PATH_PARAM.findall(route)) == 1:
             return route
     return None
+
+
+def _created_new_object(method: str, reply: dict[str, Any], probe: str) -> bool | None:
+    """A POST without an id in the path was accepted: did it create an object?
+
+    True when the answer is an object with an id that holds the PROBE word we sent (the app
+    stored what we gave it under a new id). None otherwise: not proven either way.
+    """
+    if method != "POST" or probe not in str(reply.get("body", "")):
+        return None
+    data = _json_dict(reply, ok_statuses=(200, 201))
+    return True if data is not None and object_id_from(data.get("id")) is not None else None
 
 
 def _foreign_secret(session: Any, obj_name: str, role: str) -> str:

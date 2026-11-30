@@ -46,7 +46,7 @@ uvicorn target_app.main:app --host 127.0.0.1 --port 8000
 python cli.py run --repo . --url :8000
 ```
 
-The results page opens in your browser and fills up while the scan runs. Red means a leak, green means safe, grey means unknown. Click a red square to see the server's answer with the secret highlighted, and commands you can copy into a terminal to see the leak yourself. Press Ctrl+C to stop.
+The results page opens in your browser and fills up while the scan runs. Red means a leak, green means safe, grey means unknown. Click a red square to see the server's answer with the secret highlighted, and commands you can copy into a terminal to see the leak yourself. Those commands make their own victim user and object, so they still work after the demo app was restarted. Press Ctrl+C to stop.
 
 You should see 3 red squares: the second user can read the first user's invoice, and both users can make themselves admin.
 
@@ -76,11 +76,15 @@ Run step 2 again: now every square that was red turns green.
 
 The scan itself takes under a second, so the page shows the results 0.15 s apart to make them easy to follow. Add `--pace 0` for the real speed, `--no-open` if you want to open the link yourself, or `--no-live` to only print the result.
 
-**Using your own tokens.** If the app's sign-up can't be driven by code, give Snitch two existing users' tokens instead. It skips sign-up, still plants its own objects, and skips role changes so your real accounts keep their roles:
+**Using your own tokens.** If the app's sign-up can't be driven by code, give Snitch two existing users' tokens instead. It skips sign-up, still plants its own objects, and skips role changes so your real accounts keep their roles.
+
+> **Warning:** with `--tokens` the test objects Snitch creates (invoices, orders… with `MARKER-…` / `PROBE-…` text in them) are made **in those real accounts and stay there**; Snitch does not delete them afterwards. Writes it tests (PUT, PATCH, DELETE) only touch objects it made itself, but they are made in your accounts too. Use test accounts on a test copy of the app, not your own accounts on a live site.
 
 ```bash
 python cli.py run --repo . --url :8000 --tokens userA=<token> userB=<token>
 ```
+
+Before anything slow or paid (the LLM), Snitch checks that the app answers at `--url` and that the tokens are well formed (two, different), so a typo costs no LLM tokens.
 
 You can also add `admin=<token>`, put the same `KEY=VALUE` lines (or a JSON object) in a file and pass `--tokens-file`, or set `SNITCH_TOKENS`. If the app answers 401 when Snitch plants its objects with a token, the scan stops and says which token was not accepted. It also stops when userA and userB turn out to be the same account (the same token twice, or two logins of one user), because then every "other" square would be the owner reading their own data. A token that stops working later turns its squares grey, and the console warns you.
 
@@ -128,8 +132,9 @@ python -m pytest
 
 - Fix suggestions are one line each. With an LLM key they come from `SNITCH_FIX_MODEL` (or, if that is not set, the same model as `SNITCH_LLM_MODEL`); without a key, from simple rules. The LLM is sent the route's code and the server's answer, so with `--tokens` on a real app it may see real data.
 - Test users are created through `POST /signup` and `POST /login` with an email and a password. Apps that sign up another way need `--tokens`.
+- Object ids can be numbers or strings (UUIDs, slugs), as long as the app's answer has them under `id`.
 - Routes with more than one id in the path (like `/projects/{project_id}/notes/{id}`) stay grey.
-- Only FastAPI apps are supported. Routes on `APIRouter`s are found with their prefixes (`APIRouter(prefix=...)`, `include_router(..., prefix=...)`, routers in other files and routers inside routers) when the prefix is written as plain text in the code; a prefix built at run time (from a setting, say) is not. A router that is never included in the app is skipped, because the app does not serve its routes (unless routers are included in a way Snitch cannot follow, like a loop; then all are kept). If Snitch still calls a wrong path and the app answers 404, Snitch repeats the request as the object's owner: if the owner gets 404 too, the square stays grey, never green.
+- Only FastAPI apps are supported. Routes on `APIRouter`s are found with their prefixes (`APIRouter(prefix=...)`, `include_router(..., prefix=...)`, routers in other files, also outside the app's folder, and routers inside routers; `FastAPI(dependencies=[...])` counts for every route) when the prefix is written as plain text in the code; a prefix built at run time (from a setting, say) is not. A router that is never included in the app is skipped, because the app does not serve its routes, and the console says so (unless routers are included in a way Snitch cannot follow, like a loop; then all are kept, with a warning). If Snitch still calls a wrong path and the app answers 404, Snitch repeats the request as the object's owner: if the owner gets 404 too, the square stays grey, never green.
 - A route counts as "needs a login" only when one of its dependencies checks the caller: it reads the `Authorization` header, uses a FastAPI security scheme, answers 401 / 403, or has a login word in its name (`get_current_user`, `require_admin`, `verify_jwt`). Names are compared word by word, and a word like `db`, `session`, `repo` or `settings` means "hands out a resource", so `Depends(get_db)` or `Depends(get_user_db)` alone does not count.
 - Role changes (BFLA) are found for routes that end in `/role`. Other kinds of admin-only actions are only checked by reading them, not by trying them.
 - A square turns red or green only on proof; everything else stays grey. So a read that is answered with 200 but without the planted secret is grey (the app may have shown the object in a form Snitch cannot see), and so is a 401 for a logged-in test user (its token was not accepted).

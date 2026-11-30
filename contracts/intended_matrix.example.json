@@ -1,12 +1,52 @@
 [
     {
         "object": "Invoice",
+        "action": "create",
+        "route": "/invoices",
+        "method": "POST",
+        "role": "owner",
+        "intended": "ALLOW",
+        "reason": "Any logged-in user (owner) can create Invoice.",
+        "confidence": 0.92
+    },
+    {
+        "object": "Invoice",
+        "action": "create",
+        "route": "/invoices",
+        "method": "POST",
+        "role": "other",
+        "intended": "ALLOW",
+        "reason": "Any logged-in user (other) can create Invoice.",
+        "confidence": 0.92
+    },
+    {
+        "object": "Invoice",
+        "action": "create",
+        "route": "/invoices",
+        "method": "POST",
+        "role": "admin",
+        "intended": "ALLOW",
+        "reason": "Any logged-in user (admin) can create Invoice.",
+        "confidence": 0.92
+    },
+    {
+        "object": "Invoice",
+        "action": "create",
+        "route": "/invoices",
+        "method": "POST",
+        "role": "anon",
+        "intended": "DENY",
+        "reason": "Route /invoices requires an authenticated user.",
+        "confidence": 0.98
+    },
+    {
+        "object": "Invoice",
         "action": "read",
         "route": "/invoices/{id}",
         "method": "GET",
         "role": "owner",
         "intended": "ALLOW",
-        "reason": "The owner can see their own invoice",
+        "reason": "The owner of the Invoice can read their own resource.",
         "confidence": 0.98
     },
     {
@@ -16,8 +56,18 @@
         "method": "GET",
         "role": "other",
         "intended": "DENY",
-        "reason": "Invoice has owner_id, so another user should not see it",
-        "confidence": 0.95
+        "reason": "Invoice has owner_id, so another user must not read someone else's Invoice.",
+        "confidence": 0.96
+    },
+    {
+        "object": "Invoice",
+        "action": "read",
+        "route": "/invoices/{id}",
+        "method": "GET",
+        "role": "admin",
+        "intended": "ALLOW",
+        "reason": "An administrator may read any Invoice for moderation.",
+        "confidence": 0.9
     },
     {
         "object": "Invoice",
@@ -26,8 +76,18 @@
         "method": "GET",
         "role": "anon",
         "intended": "DENY",
-        "reason": "Route requires login (get_current_user)",
-        "confidence": 0.97
+        "reason": "Route /invoices/{id} requires an authenticated user.",
+        "confidence": 0.98
+    },
+    {
+        "object": "Invoice",
+        "action": "delete",
+        "route": "/invoices/{id}",
+        "method": "DELETE",
+        "role": "owner",
+        "intended": "ALLOW",
+        "reason": "The owner of the Invoice can delete their own resource.",
+        "confidence": 0.98
     },
     {
         "object": "Invoice",
@@ -36,8 +96,8 @@
         "method": "DELETE",
         "role": "other",
         "intended": "DENY",
-        "reason": "Deleting someone else's invoice is not allowed",
-        "confidence": 0.95
+        "reason": "Invoice has owner_id, so another user must not delete someone else's Invoice.",
+        "confidence": 0.96
     },
     {
         "object": "Invoice",
@@ -46,8 +106,28 @@
         "method": "DELETE",
         "role": "admin",
         "intended": "ALLOW",
-        "reason": "Admin can probably delete, but the code does not confirm it",
+        "reason": "[verify] Admin can probably delete Invoice, but route guards do not explicitly confirm admin override.",
         "confidence": 0.55
+    },
+    {
+        "object": "Invoice",
+        "action": "delete",
+        "route": "/invoices/{id}",
+        "method": "DELETE",
+        "role": "anon",
+        "intended": "DENY",
+        "reason": "Route /invoices/{id} requires an authenticated user.",
+        "confidence": 0.98
+    },
+    {
+        "object": "User",
+        "action": "update_role",
+        "route": "/users/{user_id}/role",
+        "method": "PUT",
+        "role": "owner",
+        "intended": "DENY",
+        "reason": "Action update_role on User is an administrative operation restricted to admin.",
+        "confidence": 0.96
     },
     {
         "object": "User",
@@ -56,7 +136,7 @@
         "method": "PUT",
         "role": "other",
         "intended": "DENY",
-        "reason": "Changing a role is an administrative action",
+        "reason": "Action update_role on User is an administrative operation restricted to admin.",
         "confidence": 0.96
     },
     {
@@ -66,7 +146,57 @@
         "method": "PUT",
         "role": "admin",
         "intended": "ALLOW",
-        "reason": "Only an admin should change roles",
+        "reason": "Administrators are authorized to update_role on User.",
         "confidence": 0.97
+    },
+    {
+        "object": "User",
+        "action": "update_role",
+        "route": "/users/{user_id}/role",
+        "method": "PUT",
+        "role": "anon",
+        "intended": "DENY",
+        "reason": "Route /users/{user_id}/role requires an authenticated user.",
+        "confidence": 0.98
+    },
+    {
+        "object": "User",
+        "action": "list",
+        "route": "/admin/users",
+        "method": "GET",
+        "role": "owner",
+        "intended": "DENY",
+        "reason": "Action list on User is an administrative operation restricted to admin.",
+        "confidence": 0.96
+    },
+    {
+        "object": "User",
+        "action": "list",
+        "route": "/admin/users",
+        "method": "GET",
+        "role": "other",
+        "intended": "DENY",
+        "reason": "Action list on User is an administrative operation restricted to admin.",
+        "confidence": 0.96
+    },
+    {
+        "object": "User",
+        "action": "list",
+        "route": "/admin/users",
+        "method": "GET",
+        "role": "admin",
+        "intended": "ALLOW",
+        "reason": "Administrators are authorized to list on User.",
+        "confidence": 0.97
+    },
+    {
+        "object": "User",
+        "action": "list",
+        "route": "/admin/users",
+        "method": "GET",
+        "role": "anon",
+        "intended": "DENY",
+        "reason": "Route /admin/users requires an authenticated user.",
+        "confidence": 0.98
     }
 ]

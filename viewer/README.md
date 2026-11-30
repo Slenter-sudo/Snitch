@@ -23,7 +23,7 @@ Then open http://127.0.0.1:8080/viewer/
 
 The page loads, in order:
 
-1. `?src=<url>` from the address bar, for example `?src=../demo/results.frozen.json`
+1. `?src=<url>` from the address bar, for example `?src=../demo/results.frozen.json` (only a file on the same server: a link to another site is refused, so nobody can slip you their own "Run it yourself" commands)
 2. `../output/results.json` (what `python cli.py run` writes)
 3. `results.sample.json` (fake data, shown with a "SAMPLE data" banner)
 

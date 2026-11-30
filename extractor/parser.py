@@ -19,6 +19,15 @@ OWNERSHIP_FIELD_CANDIDATES = (
     "author_id",
     "creator_id",
     "created_by",
+    # the person an object belongs to, under the app's own word for that person
+    "customer_id",
+    "patient_id",
+    "member_id",
+    "client_id",
+    "account_id",
+    "buyer_id",
+    "person_id",
+    "profile_id",
 )
 HTTP_METHOD_ORDER = {"GET": 0, "POST": 1, "PUT": 2, "PATCH": 3, "DELETE": 4}
 IGNORED_HTTP_METHODS = {"HEAD", "OPTIONS"}
@@ -45,6 +54,7 @@ IGNORED_REPO_DIRS = {
     "contracts",
     "demo",
     "demo_apps",  # second demo apps: scan them with --repo demo_apps/<name>
+    "evaluation",
     "output",
     "node_modules",
 }
@@ -471,7 +481,12 @@ def _flatten_bitor(node: ast.AST) -> list[ast.AST]:
 
 
 def _parse_repo_files(candidate_file: str, repo_abs: str) -> list[tuple[str, ast.Module]]:
-    """Parse candidate_file first and other local Python files without importing code."""
+    """Parse candidate_file first, then the other Python files (without importing any code).
+
+    Order: the app file, its own folder, then the rest of the repo. Routers often live next
+    to the app's folder (app/main.py beside routers/), so the whole repo is read; the app's
+    own folder comes first, so its classes and functions win when names clash.
+    """
     candidate_abs = os.path.abspath(candidate_file)
     try:
         with open(candidate_abs, "r", encoding="utf-8") as f:
@@ -484,8 +499,10 @@ def _parse_repo_files(candidate_file: str, repo_abs: str) -> list[tuple[str, ast
     seen = {candidate_abs}
     candidate_dir = os.path.dirname(candidate_abs)
 
-    if os.path.isdir(candidate_dir):
-        for root, dirs, files in os.walk(candidate_dir):
+    for top in dict.fromkeys([candidate_dir, os.path.abspath(repo_abs)]):
+        if not os.path.isdir(top):
+            continue
+        for root, dirs, files in os.walk(top):
             dirs[:] = sorted(d for d in dirs if d not in IGNORED_REPO_DIRS)
             for filename in sorted(files):
                 if not filename.endswith(".py"):
@@ -1006,8 +1023,11 @@ class _RouterMap:
 
     def __init__(self, parsed_files: list[tuple[str, ast.Module]]) -> None:
         self.parsed_paths = [path for path, _ in parsed_files]
+        self._lines: dict[int, int] = {}
         self.own: dict[RouterKey, tuple[str, list[str]]] = {}  # own prefix, own dependencies
         self.app_vars: dict[str, set[str]] = {}  # file -> variables holding FastAPI()
+        # file -> FastAPI(dependencies=[...]): guards that run before EVERY route of the app
+        self.app_deps: dict[str, list[str]] = {}
         self.imports: dict[str, dict[str, tuple[str | None, str | None]]] = {}
         includes: list[tuple[str, ast.AST, ast.AST, str, list[str]]] = []
 
@@ -1027,6 +1047,9 @@ class _RouterMap:
                     self.own[(path, target.id)] = (prefix, _deps_from_list(_call_kw(value, "dependencies")))
                 elif call_name == "FastAPI":
                     self.app_vars.setdefault(path, set()).add(target.id)
+                    self.app_deps.setdefault(path, []).extend(
+                        _deps_from_list(_call_kw(value, "dependencies"))
+                    )
             for node in ast.walk(tree):
                 if (
                     isinstance(node, ast.Call)
@@ -1041,16 +1064,22 @@ class _RouterMap:
                         _const_str(_call_kw(node, "prefix")) or "",
                         _deps_from_list(_call_kw(node, "dependencies")),
                     ))
+                    self._lines[id(node.args[0])] = node.lineno
 
         # child router -> (parent router or None for the app, include prefix, include deps)
         self.parent: dict[RouterKey, tuple[RouterKey | None, str, list[str]]] = {}
         # An include_router(...) whose router we cannot name (e.g. `for r in routers:
         # app.include_router(r)`): then we cannot tell which routers are unused, so all count.
         self.unresolved_include = False
+        # (file, line, "include_router(r)") of each such call, for the warning
+        self.unresolved_where: list[tuple[str, Any, str]] = []
         for path, parent_expr, child_expr, prefix, deps in includes:
             child = self.resolve(path, child_expr)
             if child is None:
                 self.unresolved_include = True
+                self.unresolved_where.append(
+                    (path, self._lines.get(id(child_expr), "?"), f"include_router({ast.unparse(child_expr)})")
+                )
                 continue
             if child in self.parent:
                 continue
@@ -1147,6 +1176,20 @@ def _ast_extract_from_candidate(
 
     raw_routes: list[dict[str, Any]] = []
     request_model_names: set[str] = set()
+    skipped_routers: dict[RouterKey, list[str]] = {}  # never included: their routes, for a note
+
+    def _expand_deps(deps: list[str]) -> list[str]:
+        """The dependencies and, recursively, what they depend on themselves."""
+        found: list[str] = []
+        for dep in deps:
+            found.append(dep)
+            dep_fn = func_map.get(dep.split("(", 1)[0])
+            if dep_fn is not None:
+                found.extend(_ast_collect_function_guards(dep_fn, func_map))
+        return found
+
+    # FastAPI(dependencies=[Depends(get_current_user)]): runs before every route of the app.
+    app_guards = _expand_deps(routers.app_deps.get(os.path.abspath(candidate), []))
 
     def _scan_file_routes(file_path: str, tree: ast.Module, routers_only: bool = False) -> None:
         rel_file = os.path.relpath(file_path, repo_abs).replace("\\", "/")
@@ -1163,7 +1206,11 @@ def _ast_extract_from_candidate(
                 if routers_only and router_key is None:
                     continue
                 if router_key is not None and not routers.is_served(router_key):
-                    continue  # a router that is never included: the app has no such route
+                    # A router that is never included: the app has no such route.
+                    skipped_routers.setdefault(router_key, []).extend(
+                        f"{m} {router_prefix + route_path}" for m in methods
+                    )
+                    continue
                 route_path = router_prefix + route_path
                 path_params = PATH_PARAM_PATTERN.findall(route_path)
                 path_param_set = set(path_params)
@@ -1180,16 +1227,12 @@ def _ast_extract_from_candidate(
                         request_model_names.add(type_name)
                         break
 
-                # Guards of the router (APIRouter(dependencies=[...]) / include_router(...,
-                # dependencies=[...])) run before the route's own ones.
-                router_guards: list[str] = []
-                for dep in router_deps:
-                    router_guards.append(dep)
-                    dep_fn = func_map.get(dep.split("(", 1)[0])
-                    if dep_fn is not None:
-                        router_guards.extend(_ast_collect_function_guards(dep_fn, func_map))
+                # Guards of the app (FastAPI(dependencies=[...])) and of the router
+                # (APIRouter(dependencies=[...]) / include_router(..., dependencies=[...]))
+                # run before the route's own ones.
                 guards = list(dict.fromkeys(
-                    router_guards
+                    app_guards
+                    + _expand_deps(router_deps)
                     + _ast_collect_function_guards(fn_node, func_map, decorator_call=dec_call)
                 ))
                 raw_routes.append(
@@ -1206,11 +1249,31 @@ def _ast_extract_from_candidate(
     candidate_path, candidate_tree = parsed_files[0]
     _scan_file_routes(candidate_path, candidate_tree)
     candidate_has_routes = bool(raw_routes)
-    # Routes on APIRouters in other files (routers/users.py and so on) belong to the app too.
-    # If the app file itself has no routes, every route decorator in the other files counts
-    # (for example @app.get in a routes.py that imports the app).
+    candidate_dir = os.path.normcase(os.path.dirname(candidate_path)) + os.sep
+    # Routes on APIRouters in other files (routers/users.py and so on, also outside the app's
+    # folder) belong to the app too. If the app file itself has no routes, every route
+    # decorator in its own folder counts (for example @app.get in a routes.py that imports
+    # the app); outside its folder only routers count, so another app's routes never do.
     for extra_path, extra_tree in parsed_files[1:]:
-        _scan_file_routes(extra_path, extra_tree, routers_only=candidate_has_routes)
+        in_app_folder = os.path.normcase(extra_path).startswith(candidate_dir)
+        _scan_file_routes(
+            extra_path, extra_tree, routers_only=candidate_has_routes or not in_app_folder
+        )
+
+    # Say what was left out, so no route disappears without a word.
+    for (router_file, router_var), skipped in skipped_routers.items():
+        rel = os.path.relpath(router_file, repo_abs).replace("\\", "/")
+        print(
+            f"Note: {rel}: router `{router_var}` is never included in the app, so its "
+            f"{len(skipped)} route(s) are not checked ({', '.join(skipped[:3])}"
+            f"{', ...' if len(skipped) > 3 else ''})"
+        )
+    for where_file, where_line, call_text in routers.unresolved_where:
+        rel = os.path.relpath(where_file, repo_abs).replace("\\", "/")
+        print(
+            f"Warning: {rel}:{where_line} {call_text}: Snitch cannot tell which router this "
+            "adds, so every router in the code is kept (their prefixes may be missing)"
+        )
 
     explicit_models = _ast_extract_explicit_models(parsed_files, class_infos)
     if explicit_models is not None:

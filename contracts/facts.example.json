@@ -1,14 +1,26 @@
 {
-    "app": {"framework": "fastapi", "entry": "target_app/main.py" },
+    "app": {
+        "framework": "fastapi",
+        "entry": "target_app/main.py"
+    },
     "models": [
         {
             "name": "Invoice",
-            "fields": ["id", "owner_id", "amount", "note"],
+            "fields": [
+                "id",
+                "owner_id",
+                "amount",
+                "note"
+            ],
             "ownership_field": "owner_id"
         },
         {
             "name": "User",
-            "fields": ["id", "email", "role"],
+            "fields": [
+                "id",
+                "email",
+                "role"
+            ],
             "ownership_field": null
         }
     ],
@@ -22,7 +34,7 @@
             "requires_auth": false,
             "guards": [],
             "ownership_field": null,
-            "source": "target_app/main.py:12"
+            "source": "target_app/main.py:168"
         },
         {
             "route": "/login",
@@ -33,7 +45,7 @@
             "requires_auth": false,
             "guards": [],
             "ownership_field": null,
-            "source": "target_app/main.py:24"
+            "source": "target_app/main.py:176"
         },
         {
             "route": "/invoices",
@@ -42,42 +54,70 @@
             "path_params": [],
             "request_model": "InvoiceBody",
             "requires_auth": true,
-            "guards": ["get_current_user"],
+            "guards": [
+                "get_current_user"
+            ],
             "ownership_field": "owner_id",
-            "source": "target_app/main.py:33"
+            "source": "target_app/main.py:187"
         },
         {
             "route": "/invoices/{id}",
             "method": "GET",
             "object": "Invoice",
-            "path_params": ["id"],
+            "path_params": [
+                "id"
+            ],
             "request_model": null,
             "requires_auth": true,
-            "guards": ["get_current_user"],
+            "guards": [
+                "get_current_user"
+            ],
             "ownership_field": "owner_id",
-            "source": "target_app/main.py:40"
+            "source": "target_app/main.py:192"
         },
         {
             "route": "/invoices/{id}",
             "method": "DELETE",
             "object": "Invoice",
-            "path_params": ["id"],
+            "path_params": [
+                "id"
+            ],
             "request_model": null,
             "requires_auth": true,
-            "guards": ["get_current_user"],
+            "guards": [
+                "get_current_user"
+            ],
             "ownership_field": "owner_id",
-            "source": "target_app/main.py:52"
+            "source": "target_app/main.py:203"
         },
         {
             "route": "/users/{user_id}/role",
             "method": "PUT",
             "object": "User",
-            "path_params": ["user_id"],
+            "path_params": [
+                "user_id"
+            ],
             "request_model": "RoleBody",
             "requires_auth": true,
-            "guards": ["get_current_user"],
+            "guards": [
+                "get_current_user"
+            ],
             "ownership_field": null,
-            "source": "target_app/main.py:63"
+            "source": "target_app/main.py:216"
+        },
+        {
+            "route": "/admin/users",
+            "method": "GET",
+            "object": "User",
+            "path_params": [],
+            "request_model": null,
+            "requires_auth": true,
+            "guards": [
+                "require_admin",
+                "get_current_user"
+            ],
+            "ownership_field": null,
+            "source": "target_app/main.py:230"
         }
     ]
 }
