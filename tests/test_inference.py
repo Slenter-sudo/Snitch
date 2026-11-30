@@ -528,6 +528,7 @@ def test_require_llm_names_the_object_that_failed(tmp_path, monkeypatch):
     ("Error code: 429 - ... Please try again in 1m2.5s.", 60.0),
     ("Error code: 429 - ... Please try again in 250ms.", 0.75),
     ("Error code: 429 - rate limited", 10.0),
+    ("Error code: 429 - tokens per day (TPD) ... Please try again in 12m14.832s.", None),
     ("Error code: 401 - bad key", None),
 ])
 def test_rate_limit_wait_reads_what_the_provider_asks(text, wait):

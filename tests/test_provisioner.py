@@ -485,7 +485,9 @@ def test_run_engine_and_cli_with_tokens_work_when_signup_is_disabled(tmp_path, m
     assert len(role_cells) == 4
     for rc in role_cells:
         assert rc["status"] == "UNKNOWN"
-        assert "would change your real account's role" in rc["unknown_reason"]
+        assert rc["unknown_reason"].startswith("skipped with --tokens")
+        if rc["role"] in ("owner", "other"):
+            assert "would change your real account's role" in rc["unknown_reason"]
 
     delete_other = next(
         r for r in results if (r["method"], r["route"], r["role"]) == ("DELETE", "/invoices/{id}", "other")

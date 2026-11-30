@@ -470,6 +470,20 @@ def validate_intended_matrix(
                 # here would turn the normal 200 into a false red cell.
                 owner_cell["intended"] = "ALLOW"
                 owner_cell["reason"] = f"The owner can read their own {row['object']}."
+            anon_cell = by_key.get((row["object"], row["action"], "anon"))
+            if anon_cell is not None and anon_cell["intended"] == "ALLOW":
+                # Whatever someone who is not logged in may do, a logged-in user may do too.
+                # A DENY there would make the same harmless answer red for one and green
+                # for the other.
+                for role in ("owner", "other"):
+                    user_cell = by_key.get((row["object"], row["action"], role))
+                    if user_cell is not None and user_cell["intended"] == "DENY":
+                        user_cell["intended"] = "ALLOW"
+                        user_cell["reason"] = (
+                            f"Anyone may {row['action']} without logging in, so a logged-in "
+                            f"user ({role}) may too."
+                        )
+                        user_cell["confidence"] = anon_cell["confidence"]
             if "{" in row["route"]:
                 continue
             owner_cell = by_key.get((row["object"], row["action"], "owner"))
@@ -514,12 +528,17 @@ def _has_person_reference(facts: dict[str, Any], object_name: str) -> bool:
     return False
 
 
+def is_admin_path(route_path: Any) -> bool:
+    """True if a path has an "admin" segment: /admin/users, but also /api/v1/admin/users."""
+    return "admin" in [seg.lower() for seg in str(route_path or "").strip("/").split("/")]
+
+
 def _is_admin_only_row(row: dict[str, Any]) -> bool:
     """Admin-scoped by its guards, path, action or request body (same test as the rules)."""
     guards = [str(g).lower() for g in row.get("guards") or []]
     return (
         any("admin" in g for g in guards)
-        or str(row.get("route", "")).startswith("/admin")
+        or is_admin_path(row.get("route"))
         or row.get("action") == "update_role"
         or "role" in str(row.get("request_model") or "").lower()
     )
@@ -540,15 +559,40 @@ def _decide_cell_policy(row: dict[str, Any], role: str) -> tuple[str, str, float
 
     is_admin_only = (
         any("admin" in g for g in guards)
-        or route_path.startswith("/admin")
+        or is_admin_path(route_path)
         or action == "update_role"
         or "role" in request_model
+    )
+
+    # Owned by a person (owner_id / user_id / tenant_id), named by its id: private data,
+    # even when the code forgot to ask for a login. Authored content (author_id) is not.
+    privately_owned = bool(
+        ownership_field
+        and path_params
+        and not ownership_parent
+        and ownership_field not in AUTHOR_OWNERSHIP_FIELDS
     )
 
     if role == "anon":
         if requires_auth or is_admin_only:
             return ("DENY", f"Route {route_path} requires an authenticated user.", 0.98)
+        if privately_owned:
+            return (
+                "DENY",
+                f"{VERIFY_TAG} {obj_name} has {ownership_field}, so it belongs to a user, but "
+                f"{route_path} asks for no login; someone who is not logged in should not {action} it.",
+                0.65,
+            )
         return ("ALLOW", f"Route {route_path} does not require authentication.", 0.9)
+
+    if not requires_auth and not is_admin_only and not privately_owned:
+        # Anyone may call it without logging in, so the code treats it as public: a
+        # logged-in user may too (otherwise a public page would turn into a red cell).
+        return (
+            "ALLOW",
+            f"Route {route_path} needs no login, so it is public and {role} may {action} {obj_name} too.",
+            0.85,
+        )
 
     if is_admin_only:
         if role == "admin":
@@ -667,6 +711,7 @@ def _backfill_missing_cells(
 
 RATE_LIMIT_RETRIES = 3  # how many times to wait and try again after "429 too many requests"
 MAX_RATE_LIMIT_WAIT = 60.0
+GIVE_UP_AFTER_WAIT = 120.0  # the provider asks for a longer wait: stop instead
 _sleep = time.sleep  # tests replace it, so they never really wait
 _TRY_AGAIN = re.compile(r"try again in\s+(?:(\d+)m)?\s*([\d.]+)\s*(ms|s)?", re.IGNORECASE)
 
@@ -684,6 +729,10 @@ def rate_limit_wait(exc: Exception) -> float | None:
         return 10.0
     minutes, amount, unit = match.groups()
     seconds = float(amount) / (1000 if unit == "ms" else 1) + 60 * int(minutes or 0)
+    if seconds > GIVE_UP_AFTER_WAIT:
+        # e.g. a daily token limit ("try again in 12m14s"): a few 60 s waits cannot help,
+        # so fail now with the provider's message instead of waiting for minutes.
+        return None
     return min(seconds + 0.5, MAX_RATE_LIMIT_WAIT)
 
 

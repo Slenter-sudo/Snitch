@@ -1,6 +1,83 @@
 [
     {
         "object": "Invoice",
+        "action": "create",
+        "route": "/invoices",
+        "method": "POST",
+        "role": "owner",
+        "intended": "ALLOW",
+        "status": "SAFE",
+        "http_status": 200,
+        "secret_found": false,
+        "breach": false,
+        "poc": {
+            "curl": "",
+            "response": "",
+            "fix": ""
+        },
+        "reason": "Any logged-in user (owner) can create Invoice.",
+        "confidence": 0.92
+    },
+    {
+        "object": "Invoice",
+        "action": "create",
+        "route": "/invoices",
+        "method": "POST",
+        "role": "other",
+        "intended": "ALLOW",
+        "status": "SAFE",
+        "http_status": 200,
+        "secret_found": false,
+        "breach": false,
+        "poc": {
+            "curl": "",
+            "response": "",
+            "fix": ""
+        },
+        "reason": "Any logged-in user (other) can create Invoice.",
+        "confidence": 0.92
+    },
+    {
+        "object": "Invoice",
+        "action": "create",
+        "route": "/invoices",
+        "method": "POST",
+        "role": "admin",
+        "intended": "ALLOW",
+        "status": "UNKNOWN",
+        "http_status": null,
+        "secret_found": false,
+        "breach": false,
+        "poc": {
+            "curl": "",
+            "response": "",
+            "fix": ""
+        },
+        "unknown_reason": "no admin account: pass --admin-email and --admin-password",
+        "reason": "Any logged-in user (admin) can create Invoice.",
+        "confidence": 0.92
+    },
+    {
+        "object": "Invoice",
+        "action": "create",
+        "route": "/invoices",
+        "method": "POST",
+        "role": "anon",
+        "intended": "DENY",
+        "status": "SAFE",
+        "http_status": 401,
+        "secret_found": false,
+        "breach": false,
+        "poc": {
+            "curl": "",
+            "response": "",
+            "fix": ""
+        },
+        "reason": "Route /invoices requires an authenticated user.",
+        "confidence": 0.98
+    },
+    {
+        "object": "Invoice",
         "action": "read",
         "route": "/invoices/{id}",
         "method": "GET",
@@ -8,13 +85,15 @@
         "intended": "ALLOW",
         "status": "SAFE",
         "http_status": 200,
-        "secret_found": true,
+        "secret_found": false,
         "breach": false,
         "poc": {
             "curl": "",
             "response": "",
             "fix": ""
-        }
+        },
+        "reason": "The owner of the Invoice can read their own resource.",
+        "confidence": 0.98
     },
     {
         "object": "Invoice",
@@ -28,10 +107,36 @@
         "secret_found": true,
         "breach": true,
         "poc": {
-            "curl": "curl -X GET http://127.0.0.1:8000/invoices/1 -H 'Authorization: Bearer <other_token>'",
-            "response": "{\"id\":1,\"owner_id\":2,\"amount\":100.0,\"note\":\"MARKER-e3989c\"}",
+            "curl": "curl -X GET http://localhost:8000/invoices/1 -H 'Authorization: Bearer <other_token>'",
+            "response": "{\"id\":1,\"owner_id\":2,\"amount\":100.0,\"note\":\"MARKER-43a28b\"}",
+            "fix": "Add an owner check, e.g. if user.role != \"admin\" and invoice.owner_id != user.id: raise HTTPException(status_code=403, detail=\"Not allowed\").",
+            "repro": {
+                "bash": "BASE=http://127.0.0.1:8000\nEMAIL=\"judge-$(date +%s)-$RANDOM@snitch.test\"  # new every time, so you can run it again\nLOGIN=\"{\\\"email\\\":\\\"$EMAIL\\\",\\\"password\\\":\\\"judge-demo-pass\\\"}\"\n\n# 1. Sign up a brand-new user\nUSER_ID=$(curl -s -X POST \"$BASE/signup\" -H 'Content-Type: application/json' -d \"$LOGIN\" | python3 -c 'import json,sys; print(json.load(sys.stdin).get(\"id\", \"\"))')\n\n# 2. Log in as that user and keep the token\nTOKEN=$(curl -s -X POST \"$BASE/login\" -H 'Content-Type: application/json' -d \"$LOGIN\" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get(\"token\") or d.get(\"access_token\"))')\n\n# 3. Send the request Snitch flagged\ncurl -s -X GET \"$BASE/invoices/1\" -H \"Authorization: Bearer $TOKEN\"\necho\n\n# Expected: the answer contains MARKER-43a28b, the secret Snitch planted in another user's data.\n",
+                "powershell": "$Base = 'http://127.0.0.1:8000'\n$Login = @{ email = \"judge-$(Get-Random)@snitch.test\"; password = 'judge-demo-pass' } | ConvertTo-Json\n\n# 1. Sign up a brand-new user\n$User = Invoke-RestMethod -Method Post -Uri \"$Base/signup\" -ContentType \"application/json\" -Body $Login\n\n# 2. Log in as that user and keep the token\n$Reply = Invoke-RestMethod -Method Post -Uri \"$Base/login\" -ContentType \"application/json\" -Body $Login\n$Token = if ($Reply.token) { $Reply.token } elseif ($Reply.access_token) { $Reply.access_token } else { '' }\n\n# 3. Send the request Snitch flagged\nInvoke-RestMethod -Method Get -Uri \"$Base/invoices/1\" -Headers @{ Authorization = \"Bearer $Token\" } | ConvertTo-Json -Depth 5\n\n# Expected: the answer contains MARKER-43a28b, the secret Snitch planted in another user's data.\n"
+            }
+        },
+        "reason": "Invoice has owner_id, so another user must not read someone else's Invoice.",
+        "confidence": 0.96
+    },
+    {
+        "object": "Invoice",
+        "action": "read",
+        "route": "/invoices/{id}",
+        "method": "GET",
+        "role": "admin",
+        "intended": "ALLOW",
+        "status": "UNKNOWN",
+        "http_status": null,
+        "secret_found": false,
+        "breach": false,
+        "poc": {
+            "curl": "",
+            "response": "",
             "fix": ""
-        }
+        },
+        "unknown_reason": "no admin account: pass --admin-email and --admin-password",
+        "reason": "An administrator may read any Invoice for moderation.",
+        "confidence": 0.9
     },
     {
         "object": "Invoice",
@@ -48,7 +153,28 @@
             "curl": "",
             "response": "",
             "fix": ""
-        }
+        },
+        "reason": "Route /invoices/{id} requires an authenticated user.",
+        "confidence": 0.98
+    },
+    {
+        "object": "Invoice",
+        "action": "delete",
+        "route": "/invoices/{id}",
+        "method": "DELETE",
+        "role": "owner",
+        "intended": "ALLOW",
+        "status": "SAFE",
+        "http_status": 200,
+        "secret_found": false,
+        "breach": false,
+        "poc": {
+            "curl": "",
+            "response": "",
+            "fix": ""
+        },
+        "reason": "The owner of the Invoice can delete their own resource.",
+        "confidence": 0.98
     },
     {
         "object": "Invoice",
@@ -65,7 +191,9 @@
             "curl": "",
             "response": "",
             "fix": ""
-        }
+        },
+        "reason": "Invoice has owner_id, so another user must not delete someone else's Invoice.",
+        "confidence": 0.96
     },
     {
         "object": "Invoice",
@@ -83,6 +211,189 @@
             "response": "",
             "fix": ""
         },
-        "unknown_reason": "no admin account: pass --admin-email and --admin-password"
+        "unknown_reason": "no admin account: pass --admin-email and --admin-password",
+        "reason": "[verify] Admin can probably delete Invoice, but route guards do not explicitly confirm admin override.",
+        "confidence": 0.55
+    },
+    {
+        "object": "Invoice",
+        "action": "delete",
+        "route": "/invoices/{id}",
+        "method": "DELETE",
+        "role": "anon",
+        "intended": "DENY",
+        "status": "SAFE",
+        "http_status": 401,
+        "secret_found": false,
+        "breach": false,
+        "poc": {
+            "curl": "",
+            "response": "",
+            "fix": ""
+        },
+        "reason": "Route /invoices/{id} requires an authenticated user.",
+        "confidence": 0.98
+    },
+    {
+        "object": "User",
+        "action": "update_role",
+        "route": "/users/{user_id}/role",
+        "method": "PUT",
+        "role": "owner",
+        "intended": "DENY",
+        "status": "BREACH",
+        "http_status": 200,
+        "secret_found": false,
+        "breach": true,
+        "poc": {
+            "curl": "curl -X PUT http://localhost:8000/users/6/role -H 'Authorization: Bearer <owner_token>' -H 'Content-Type: application/json' -d '{\"role\":\"admin\"}'",
+            "response": "{\"id\":6,\"email\":\"snitch-01cf9a6b-owner-4e60c0@snitch.test\",\"role\":\"admin\"}",
+            "fix": "Require admin role, e.g. if user.role != \"admin\": raise HTTPException(status_code=403, detail=\"Admins only\") (or Depends(require_admin)).",
+            "repro": {
+                "bash": "BASE=http://127.0.0.1:8000\nEMAIL=\"judge-$(date +%s)-$RANDOM@snitch.test\"  # new every time, so you can run it again\nLOGIN=\"{\\\"email\\\":\\\"$EMAIL\\\",\\\"password\\\":\\\"judge-demo-pass\\\"}\"\n\n# 1. Sign up a brand-new user\nUSER_ID=$(curl -s -X POST \"$BASE/signup\" -H 'Content-Type: application/json' -d \"$LOGIN\" | python3 -c 'import json,sys; print(json.load(sys.stdin).get(\"id\", \"\"))')\n\n# 2. Log in as that user and keep the token\nTOKEN=$(curl -s -X POST \"$BASE/login\" -H 'Content-Type: application/json' -d \"$LOGIN\" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get(\"token\") or d.get(\"access_token\"))')\n\n# 3. Send the request Snitch flagged\ncurl -s -X PUT \"$BASE/users/$USER_ID/role\" -H \"Authorization: Bearer $TOKEN\" -H 'Content-Type: application/json' -d '{\"role\":\"admin\"}'\necho\n\n# Expected: the answer shows \"role\": \"admin\", so a normal user just changed their own role.\n",
+                "powershell": "$Base = 'http://127.0.0.1:8000'\n$Login = @{ email = \"judge-$(Get-Random)@snitch.test\"; password = 'judge-demo-pass' } | ConvertTo-Json\n\n# 1. Sign up a brand-new user\n$User = Invoke-RestMethod -Method Post -Uri \"$Base/signup\" -ContentType \"application/json\" -Body $Login\n\n# 2. Log in as that user and keep the token\n$Reply = Invoke-RestMethod -Method Post -Uri \"$Base/login\" -ContentType \"application/json\" -Body $Login\n$Token = if ($Reply.token) { $Reply.token } elseif ($Reply.access_token) { $Reply.access_token } else { '' }\n\n# 3. Send the request Snitch flagged\nInvoke-RestMethod -Method Put -Uri \"$Base/users/$($User.id)/role\" -Headers @{ Authorization = \"Bearer $Token\" } -ContentType \"application/json\" -Body '{\"role\": \"admin\"}' | ConvertTo-Json -Depth 5\n\n# Expected: the answer shows \"role\": \"admin\", so a normal user just changed their own role.\n"
+            }
+        },
+        "reason": "Action update_role on User is an administrative operation restricted to admin.",
+        "confidence": 0.96
+    },
+    {
+        "object": "User",
+        "action": "update_role",
+        "route": "/users/{user_id}/role",
+        "method": "PUT",
+        "role": "other",
+        "intended": "DENY",
+        "status": "BREACH",
+        "http_status": 200,
+        "secret_found": false,
+        "breach": true,
+        "poc": {
+            "curl": "curl -X PUT http://localhost:8000/users/7/role -H 'Authorization: Bearer <other_token>' -H 'Content-Type: application/json' -d '{\"role\":\"admin\"}'",
+            "response": "{\"id\":7,\"email\":\"snitch-01cf9a6b-other-c4eee2@snitch.test\",\"role\":\"admin\"}",
+            "fix": "Require admin role, e.g. if user.role != \"admin\": raise HTTPException(status_code=403, detail=\"Admins only\") (or Depends(require_admin)).",
+            "repro": {
+                "bash": "BASE=http://127.0.0.1:8000\nEMAIL=\"judge-$(date +%s)-$RANDOM@snitch.test\"  # new every time, so you can run it again\nLOGIN=\"{\\\"email\\\":\\\"$EMAIL\\\",\\\"password\\\":\\\"judge-demo-pass\\\"}\"\n\n# 1. Sign up a brand-new user\nUSER_ID=$(curl -s -X POST \"$BASE/signup\" -H 'Content-Type: application/json' -d \"$LOGIN\" | python3 -c 'import json,sys; print(json.load(sys.stdin).get(\"id\", \"\"))')\n\n# 2. Log in as that user and keep the token\nTOKEN=$(curl -s -X POST \"$BASE/login\" -H 'Content-Type: application/json' -d \"$LOGIN\" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get(\"token\") or d.get(\"access_token\"))')\n\n# 3. Send the request Snitch flagged\ncurl -s -X PUT \"$BASE/users/$USER_ID/role\" -H \"Authorization: Bearer $TOKEN\" -H 'Content-Type: application/json' -d '{\"role\":\"admin\"}'\necho\n\n# Expected: the answer shows \"role\": \"admin\", so a normal user just changed their own role.\n",
+                "powershell": "$Base = 'http://127.0.0.1:8000'\n$Login = @{ email = \"judge-$(Get-Random)@snitch.test\"; password = 'judge-demo-pass' } | ConvertTo-Json\n\n# 1. Sign up a brand-new user\n$User = Invoke-RestMethod -Method Post -Uri \"$Base/signup\" -ContentType \"application/json\" -Body $Login\n\n# 2. Log in as that user and keep the token\n$Reply = Invoke-RestMethod -Method Post -Uri \"$Base/login\" -ContentType \"application/json\" -Body $Login\n$Token = if ($Reply.token) { $Reply.token } elseif ($Reply.access_token) { $Reply.access_token } else { '' }\n\n# 3. Send the request Snitch flagged\nInvoke-RestMethod -Method Put -Uri \"$Base/users/$($User.id)/role\" -Headers @{ Authorization = \"Bearer $Token\" } -ContentType \"application/json\" -Body '{\"role\": \"admin\"}' | ConvertTo-Json -Depth 5\n\n# Expected: the answer shows \"role\": \"admin\", so a normal user just changed their own role.\n"
+            }
+        },
+        "reason": "Action update_role on User is an administrative operation restricted to admin.",
+        "confidence": 0.96
+    },
+    {
+        "object": "User",
+        "action": "update_role",
+        "route": "/users/{user_id}/role",
+        "method": "PUT",
+        "role": "admin",
+        "intended": "ALLOW",
+        "status": "UNKNOWN",
+        "http_status": null,
+        "secret_found": false,
+        "breach": false,
+        "poc": {
+            "curl": "",
+            "response": "",
+            "fix": ""
+        },
+        "unknown_reason": "no admin account: pass --admin-email and --admin-password",
+        "reason": "Administrators are authorized to update_role on User.",
+        "confidence": 0.97
+    },
+    {
+        "object": "User",
+        "action": "update_role",
+        "route": "/users/{user_id}/role",
+        "method": "PUT",
+        "role": "anon",
+        "intended": "DENY",
+        "status": "SAFE",
+        "http_status": 401,
+        "secret_found": false,
+        "breach": false,
+        "poc": {
+            "curl": "",
+            "response": "",
+            "fix": ""
+        },
+        "reason": "Route /users/{user_id}/role requires an authenticated user.",
+        "confidence": 0.98
+    },
+    {
+        "object": "User",
+        "action": "list",
+        "route": "/admin/users",
+        "method": "GET",
+        "role": "owner",
+        "intended": "DENY",
+        "status": "SAFE",
+        "http_status": 403,
+        "secret_found": false,
+        "breach": false,
+        "poc": {
+            "curl": "",
+            "response": "",
+            "fix": ""
+        },
+        "reason": "Action list on User is an administrative operation restricted to admin.",
+        "confidence": 0.96
+    },
+    {
+        "object": "User",
+        "action": "list",
+        "route": "/admin/users",
+        "method": "GET",
+        "role": "other",
+        "intended": "DENY",
+        "status": "SAFE",
+        "http_status": 403,
+        "secret_found": false,
+        "breach": false,
+        "poc": {
+            "curl": "",
+            "response": "",
+            "fix": ""
+        },
+        "reason": "Action list on User is an administrative operation restricted to admin.",
+        "confidence": 0.96
+    },
+    {
+        "object": "User",
+        "action": "list",
+        "route": "/admin/users",
+        "method": "GET",
+        "role": "admin",
+        "intended": "ALLOW",
+        "status": "UNKNOWN",
+        "http_status": null,
+        "secret_found": false,
+        "breach": false,
+        "poc": {
+            "curl": "",
+            "response": "",
+            "fix": ""
+        },
+        "unknown_reason": "no admin account: pass --admin-email and --admin-password",
+        "reason": "Administrators are authorized to list on User.",
+        "confidence": 0.97
+    },
+    {
+        "object": "User",
+        "action": "list",
+        "route": "/admin/users",
+        "method": "GET",
+        "role": "anon",
+        "intended": "DENY",
+        "status": "SAFE",
+        "http_status": 401,
+        "secret_found": false,
+        "breach": false,
+        "poc": {
+            "curl": "",
+            "response": "",
+            "fix": ""
+        },
+        "reason": "Route /admin/users requires an authenticated user.",
+        "confidence": 0.98
     }
 ]

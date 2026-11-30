@@ -80,16 +80,16 @@ Each item has:
 - object, action, route, method, role, intended: copied from intended_matrix.json
 - status: the verdict. The viewer colors the cell from this field.
 - http_status: the number the server answered with, for example 200 or 403. It is null if there was no answer.
-- secret_found: true if a planted secret (MARKER-xxxx) the caller must not see showed up in the response. For DENY cells that is the target object's secret. For ALLOW cells without an object id (for example a list), it is another user's secret, when that object type is private ("other" may not read it one by one); a list that shows it is a BREACH too.
+- secret_found: true if a planted secret (MARKER-xxxx) the caller must not see showed up in the response. For DENY cells that is the target object's secret, except for the "owner" role: the owner may see their own MARKER, so on a route with an object id there is nothing to look for, and on a route without one (a list, say) it is the other user's MARKER. For ALLOW cells without an object id (for example a list), it is another user's secret, when that object type is private ("other" may not read it one by one); a list that shows it is a BREACH too.
 - breach: true when the status is BREACH
 - poc: the proof
 - unknown_reason (only when status is UNKNOWN): a short, plain reason why the cell is grey, for example "no admin account: pass --admin-email and --admin-password" or "the app crashed (HTTP 500)".
 - reason, confidence (optional): copied from intended_matrix.json, so the viewer can show why the cell was expected to be ALLOW or DENY and whether a person should check it.
 
 The three possible statuses:
-- BREACH: access that should have been blocked really happened. Either the planted secret leaked or an object was changed (deleted, or a read-back shows the PROBE-xxxx word the write put in).
-- SAFE: the result matched the intention. Forbidden access was refused with 401, 403 or 404 (no other status counts as refused), or allowed access worked.
-- UNKNOWN: the cell was not tested, or its result cannot be trusted. For example, no matching object was found, the app answered 400, 422, 429 or 500, or a write was accepted but its change could not be checked. It is shown in grey and never hidden.
+- BREACH: access that should have been blocked really happened. Either the planted secret leaked or an object was proven changed: deleted, a read-back shows the PROBE-xxxx word the write put in, a field differs from the read before the write, or the write's own answer shows a value we sent in a field the read never shows.
+- SAFE: the result matched the intention, and that is proven. Forbidden access was refused with 403, with 401 for someone not logged in, or with 404 on a path that names an object which its owner can still read (no other status counts as refused); or a forbidden DELETE was answered but the object is still there; or allowed access worked.
+- UNKNOWN: the cell was not tested, or its result proves nothing. For example: no matching object was found; the app answered 400, 422, 429 or 500; a forbidden read was answered 2xx but without the planted secret; a logged-in test user got 401 (its token was not accepted); the path answered 404 although nothing is hidden there (a route without an object id, or one its owner gets 404 on too: probably a wrong path); a write was accepted but no change could be seen. It is shown in grey and never hidden.
 
 Note that status and http_status are two different things. Status is our verdict. http_status is only the raw number from the server.
 

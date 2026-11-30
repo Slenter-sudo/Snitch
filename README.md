@@ -82,7 +82,7 @@ The scan itself takes under a second, so the page shows the results 0.15 s apart
 python cli.py run --repo . --url :8000 --tokens userA=<token> userB=<token>
 ```
 
-You can also add `admin=<token>`, put the same `KEY=VALUE` lines (or a JSON object) in a file and pass `--tokens-file`, or set `SNITCH_TOKENS`.
+You can also add `admin=<token>`, put the same `KEY=VALUE` lines (or a JSON object) in a file and pass `--tokens-file`, or set `SNITCH_TOKENS`. If the app answers 401 when Snitch plants its objects with a token, the scan stops and says which token was not accepted. A token that stops working later turns its squares grey, and the console warns you.
 
 To look at a saved result later, serve the folder:
 
@@ -129,9 +129,12 @@ python -m pytest
 - Fix suggestions are one line each. With an LLM key they come from `SNITCH_FIX_MODEL` (or, if that is not set, the same model as `SNITCH_LLM_MODEL`); without a key, from simple rules. The LLM is sent the route's code and the server's answer, so with `--tokens` on a real app it may see real data.
 - Test users are created through `POST /signup` and `POST /login` with an email and a password. Apps that sign up another way need `--tokens`.
 - Routes with more than one id in the path (like `/projects/{project_id}/notes/{id}`) stay grey.
-- Only FastAPI apps are supported, and only routes added directly to `app`. Routes added through `APIRouter` with a prefix get the wrong path.
+- Only FastAPI apps are supported. Routes on `APIRouter`s are found with their prefixes (`APIRouter(prefix=...)`, `include_router(..., prefix=...)`, routers in other files and routers inside routers) when the prefix is written as plain text in the code; a prefix built at run time (from a setting, say) is not. If Snitch still calls a wrong path, the app answers 404 and the square stays grey, never green.
+- A route counts as "needs a login" only when one of its dependencies checks the caller (it reads the `Authorization` header, uses a FastAPI security scheme, answers 401 / 403, or is named like `get_current_user` / `require_admin`). `Depends(get_db)` alone does not count.
 - Role changes (BFLA) are found for routes that end in `/role`. Other kinds of admin-only actions are only checked by reading them, not by trying them.
-- After a write (PUT, PATCH, POST on an object, DELETE) Snitch reads the object back as its owner. If there is no GET route for it, or the write only sends numbers, the change cannot be checked and the square stays grey unless the answer shows the planted secret.
+- A square turns red or green only on proof; everything else stays grey. So a read that is answered with 200 but without the planted secret is grey (the app may have shown the object in a form Snitch cannot see), and so is a 401 for a logged-in test user (its token was not accepted).
+- After a write (PUT, PATCH, POST on an object) Snitch reads the object as its owner before and after. It is red when the read shows the `PROBE-…` word the write put in, when a field changed, or when the write's own answer shows a value Snitch sent in a field the read never shows. It is never green: if no change is seen (for example the app does not show that field), the square stays grey. A DELETE is green only when the owner can still read the object afterwards. Without a GET route for the object the change often cannot be checked, and the square stays grey unless the answer shows the planted secret.
+- On "owner" squares the owner's own `MARKER-…` proves nothing (they may see it), so a red owner square (a normal user doing a staff-only thing to their own object) needs a proven change.
 - The LLM's answers vary a little between runs. For a live demo, scan once, keep `output/intended_matrix.json`, and pass it with `--matrix` (same answers every time, no LLM wait).
 
 ## Safety

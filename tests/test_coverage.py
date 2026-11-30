@@ -112,7 +112,7 @@ def test_unknown_reason_wording():
     assert "expected access" in unknown_reason({**deny, "intended": "ALLOW"}, {"http_status": 403})
     put = {"method": "PUT", "intended": "DENY"}
     assert "could not be verified" in unknown_reason(put, {"http_status": 200})
-    assert "no planted secret" in unknown_reason(deny, {"http_status": 200})
+    assert "planted secret was not in the answer" in unknown_reason(deny, {"http_status": 200})
 
 
 def test_build_coverage_lists_each_unmapped_route_once():

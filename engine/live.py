@@ -11,7 +11,7 @@ What goes over the WebSocket (one JSON object per message):
     {"type": "plan",   "cells": [...], "pace": 0.15}   every cell, before any is tested
     {"type": "result", "index": 3, "result": {...}}     one results.json entry
     {"type": "fix",    "index": 3, "fix": "..."}         suggested fix for a red cell (after all cells)
-    {"type": "done",   "coverage": {...}}               the coverage line
+    {"type": "done",   "coverage": {...}, "results_file": "output/results.json"}
     {"type": "error",  "message": "..."}
 
 A page that opens late (or reloads) first gets everything sent so far, so it never misses

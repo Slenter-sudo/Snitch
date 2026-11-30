@@ -34,16 +34,30 @@ def unknown_reason(cell: dict[str, Any], result: dict[str, Any]) -> str:
     """Explain an UNKNOWN verdict from what the app answered."""
     http = result.get("http_status")
     intended = str(cell.get("intended", "")).upper()
+    role = str(cell.get("role", ""))
     if http is None:
         return "no answer from the app"
     if http >= 500:
         return f"the app crashed (HTTP {http})"
+    if http == 401 and role != "anon":
+        return (
+            f"the app did not accept the {role} user's login token (HTTP 401), "
+            "so this says nothing about the rule; check the token"
+        )
     if intended == "ALLOW":
         return f"expected access, but the app answered HTTP {http}"
+    if http == 404:
+        return (
+            "the app answered 404 Not Found for this path, so Snitch may be calling "
+            "a wrong path (for example a missing router prefix)"
+        )
     if is_write_cell(cell) and 200 <= http < 300:
         return f"the write was accepted (HTTP {http}), but the change could not be verified"
     if 200 <= http < 300:
-        return f"the app answered HTTP {http}, but there was no planted secret to look for"
+        return (
+            f"the app answered HTTP {http}, but the planted secret was not in the answer, "
+            "so it is not proven whether access was given or refused"
+        )
     return f"the result could not be judged (HTTP {http})"
 
 

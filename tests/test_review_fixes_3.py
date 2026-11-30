@@ -1,0 +1,549 @@
+"""Third review round: nothing unproven may turn green, and no harmless answer may turn red.
+
+Covers: a write whose field the GET hides, a 200 without the planted secret, the owner's
+own MARKER, APIRouter prefixes, Depends(get_db) is not a login, wrong --tokens, a wrong
+path answering 404, one fix per role, and a clear --matrix read error.
+"""
+
+import json
+import secrets
+import textwrap
+from pathlib import Path
+from typing import Any, Callable
+
+import pytest
+from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.testclient import TestClient
+from pydantic import BaseModel
+
+from engine.core import load_intended_matrix, run_engine
+from extractor.parser import extract_from_repo
+from inference.agent import (
+    InferenceError,
+    infer_intended_matrix_heuristic,
+    validate_intended_matrix,
+)
+from oracle.verdict import get_verdict
+from provisioner.core import ProvisionError
+from reporter.fixer import populate_fixes
+
+
+# --- the oracle ---------------------------------------------------------------------------
+def test_deny_read_answered_200_without_the_secret_is_unknown() -> None:
+    assert get_verdict(200, '{"id": 1, "title": "hello"}', secret="MARKER-1") == "UNKNOWN"
+    assert get_verdict(200, '{"id": 1, "note": "MARKER-1"}', secret="MARKER-1") == "BREACH"
+
+
+def test_401_for_a_logged_in_user_is_unknown_but_safe_for_anon() -> None:
+    assert get_verdict(401, "", secret="MARKER-1", authenticated=True) == "UNKNOWN"
+    assert get_verdict(401, "", secret="MARKER-1", authenticated=False) == "SAFE"
+    assert get_verdict(403, "", secret="MARKER-1", authenticated=True) == "SAFE"
+
+
+def test_404_counts_as_refusal_only_where_the_path_names_an_object() -> None:
+    assert get_verdict(404, "", secret="", not_found_is_refusal=True) == "SAFE"
+    assert get_verdict(404, "", secret="", not_found_is_refusal=False) == "UNKNOWN"
+
+
+def test_write_not_proven_either_way_is_unknown_and_only_a_proof_is_safe() -> None:
+    assert get_verdict(200, "{}", secret="", is_write=True, object_changed=None) == "UNKNOWN"
+    assert get_verdict(200, "{}", secret="", is_write=True, object_changed=False) == "SAFE"
+    assert get_verdict(200, "{}", secret="", is_write=True, object_changed=True) == "BREACH"
+
+
+# --- a small app kit ------------------------------------------------------------------------
+class Creds(BaseModel):
+    email: str
+    password: str
+
+
+def base_app() -> tuple[FastAPI, Callable[..., int]]:
+    """An app with /signup and /login (Bearer tokens); returns (app, current_user dependency)."""
+    app = FastAPI()
+    users: dict[int, str] = {}
+    tokens: dict[str, int] = {}
+
+    def current_user(authorization: str | None = Header(default=None)) -> int:
+        uid = tokens.get((authorization or "").removeprefix("Bearer ").strip())
+        if uid is None:
+            raise HTTPException(status_code=401)
+        return uid
+
+    @app.post("/signup")
+    def signup(body: Creds):
+        uid = len(users) + 1
+        users[uid] = body.email + ":" + body.password
+        return {"id": uid}
+
+    @app.post("/login")
+    def login(body: Creds):
+        for uid, cred in users.items():
+            if cred == body.email + ":" + body.password:
+                token = secrets.token_hex(8)
+                tokens[token] = uid
+                return {"token": token}
+        raise HTTPException(status_code=401)
+
+    return app, current_user
+
+
+def route(path: str, method: str, obj: str, owner_field: str | None = "owner_id",
+          request_model: str | None = None, guards: tuple[str, ...] = ("current_user",)) -> dict:
+    params = [p.strip("{}") for p in path.split("/") if p.startswith("{")]
+    return {
+        "route": path, "method": method, "object": obj, "path_params": params,
+        "request_model": request_model, "requires_auth": bool(guards), "guards": list(guards),
+        "ownership_field": owner_field, "source": "app.py:1",
+    }
+
+
+def scan(app: FastAPI, facts: dict[str, Any], tmp_path: Path,
+         matrix: list[dict[str, Any]] | None = None, **kwargs: Any) -> dict[tuple[str, str, str], dict]:
+    with TestClient(app) as client:
+        results = run_engine(
+            output_file=str(tmp_path / "results.json"),
+            client=client,
+            facts=facts,
+            intended_matrix=matrix if matrix is not None else infer_intended_matrix_heuristic(facts),
+            **kwargs,
+        )
+    return {(r["method"], r["route"], r["role"]): r for r in results}
+
+
+# --- 1. a write whose field the GET never shows ------------------------------------------------
+class CardIn(BaseModel):
+    title: str
+    pin: str
+
+
+class PinIn(BaseModel):
+    pin: str
+
+
+def cards_app(put_answers_with_card: bool) -> FastAPI:
+    """PUT /cards/{id} has no owner check (a hole). GET /cards/{id} never shows `pin`."""
+    app, current_user = base_app()
+    cards: dict[int, dict] = {}
+
+    @app.post("/cards")
+    def create(body: CardIn, uid: int = Depends(current_user)):
+        card = {"id": len(cards) + 1, "owner_id": uid, "title": body.title, "pin": body.pin}
+        cards[card["id"]] = card
+        return card
+
+    @app.get("/cards/{card_id}")
+    def read(card_id: int, uid: int = Depends(current_user)):
+        card = cards.get(card_id)
+        if card is None or card["owner_id"] != uid:
+            raise HTTPException(status_code=404)
+        return {"id": card["id"], "owner_id": card["owner_id"], "title": card["title"]}
+
+    @app.put("/cards/{card_id}")
+    def change_pin(card_id: int, body: PinIn, uid: int = Depends(current_user)):
+        card = cards[card_id]
+        card["pin"] = body.pin  # hole: no owner check
+        return card if put_answers_with_card else {"ok": True}
+
+    return app
+
+
+CARD_FACTS = {
+    "app": {"framework": "fastapi", "entry": "app.py"},
+    "models": [{"name": "Card", "fields": ["id", "owner_id", "title", "pin"], "ownership_field": "owner_id"}],
+    "routes": [
+        route("/cards", "POST", "Card", request_model="CardIn"),
+        route("/cards/{card_id}", "GET", "Card"),
+        route("/cards/{card_id}", "PUT", "Card", request_model="PinIn"),
+    ],
+}
+
+
+def test_write_on_a_field_the_get_hides_is_never_green(tmp_path) -> None:
+    put_other = scan(cards_app(put_answers_with_card=False), CARD_FACTS, tmp_path)[
+        ("PUT", "/cards/{card_id}", "other")
+    ]
+    assert put_other["http_status"] == 200
+    assert put_other["status"] == "UNKNOWN"  # was SAFE: "the probe is not in the GET"
+    assert "could not be verified" in put_other["unknown_reason"]
+
+
+def test_write_answer_showing_the_new_value_of_a_hidden_field_is_a_breach(tmp_path) -> None:
+    put_other = scan(cards_app(put_answers_with_card=True), CARD_FACTS, tmp_path)[
+        ("PUT", "/cards/{card_id}", "other")
+    ]
+    assert put_other["status"] == "BREACH"
+
+
+# --- 2. a 200 to "other" without the planted secret -----------------------------------------------
+def posts_app() -> FastAPI:
+    """GET /posts/{id} gives any logged-in user the post, but never shows the field with the secret."""
+    app, current_user = base_app()
+    posts: dict[int, dict] = {}
+
+    class PostIn(BaseModel):
+        title: str
+        body: str
+
+    @app.post("/posts")
+    def create(body: PostIn, uid: int = Depends(current_user)):
+        post = {"id": len(posts) + 1, "owner_id": uid, "title": "t", "body": body.body}
+        posts[post["id"]] = post
+        return post
+
+    @app.get("/posts/{post_id}")
+    def read(post_id: int, uid: int = Depends(current_user)):
+        post = posts[post_id]
+        return {"id": post["id"], "title": post["title"]}  # no owner check, secret not shown
+
+    return app
+
+
+def test_200_without_the_secret_is_grey_not_green(tmp_path) -> None:
+    facts = {
+        "app": {"framework": "fastapi", "entry": "app.py"},
+        "models": [{"name": "Post", "fields": ["id", "owner_id", "title", "body"], "ownership_field": "owner_id"}],
+        "routes": [route("/posts", "POST", "Post", request_model="PostIn"), route("/posts/{post_id}", "GET", "Post")],
+    }
+    cells = scan(posts_app(), facts, tmp_path)
+    other = cells[("GET", "/posts/{post_id}", "other")]
+    assert other["http_status"] == 200 and other["status"] == "UNKNOWN"
+    assert "planted secret was not in the answer" in other["unknown_reason"]
+
+
+# --- 3. the owner's own MARKER is no proof ----------------------------------------------------------
+class RefundIn(BaseModel):
+    reason: str
+
+
+def refunds_app(approve_really_changes: bool) -> FastAPI:
+    """The owner may call POST /refunds/{id}/approve (staff only by the matrix)."""
+    app, current_user = base_app()
+    refunds: dict[int, dict] = {}
+
+    @app.post("/refunds")
+    def ask(body: RefundIn, uid: int = Depends(current_user)):
+        refund = {"id": len(refunds) + 1, "user_id": uid, "reason": body.reason, "status": "pending"}
+        refunds[refund["id"]] = refund
+        return refund
+
+    @app.get("/refunds/{refund_id}")
+    def read(refund_id: int, uid: int = Depends(current_user)):
+        refund = refunds[refund_id]
+        if refund["user_id"] != uid:
+            raise HTTPException(status_code=403)
+        return refund
+
+    @app.post("/refunds/{refund_id}/approve")
+    def approve(refund_id: int, uid: int = Depends(current_user)):
+        refund = refunds[refund_id]
+        if refund["user_id"] != uid:
+            raise HTTPException(status_code=403)
+        if approve_really_changes:
+            refund["status"] = "approved"  # hole: the customer approves their own refund
+        return refund
+
+    return app
+
+
+REFUND_FACTS = {
+    "app": {"framework": "fastapi", "entry": "app.py"},
+    "models": [{"name": "Refund", "fields": ["id", "user_id", "reason", "status"], "ownership_field": "user_id"}],
+    "routes": [
+        route("/refunds", "POST", "Refund", owner_field="user_id", request_model="RefundIn"),
+        route("/refunds/{refund_id}", "GET", "Refund", owner_field="user_id"),
+        route("/refunds/{refund_id}/approve", "POST", "Refund", owner_field="user_id"),
+    ],
+}
+
+
+def staff_only_approve_matrix() -> list[dict[str, Any]]:
+    cells = infer_intended_matrix_heuristic(REFUND_FACTS)
+    for cell in cells:
+        if cell["action"] == "approve":
+            cell["intended"] = "ALLOW" if cell["role"] == "admin" else "DENY"
+    return validate_intended_matrix(cells, facts=REFUND_FACTS)
+
+
+def test_owner_cell_is_proven_by_the_change_not_by_their_own_marker(tmp_path) -> None:
+    owner = scan(refunds_app(True), REFUND_FACTS, tmp_path, matrix=staff_only_approve_matrix())[
+        ("POST", "/refunds/{refund_id}/approve", "owner")
+    ]
+    assert owner["status"] == "BREACH"  # "pending" -> "approved" in the owner's read-back
+    assert owner["secret_found"] is False  # their own MARKER is not a leaked secret
+
+
+def test_owner_cell_that_changes_nothing_is_not_red(tmp_path) -> None:
+    owner = scan(refunds_app(False), REFUND_FACTS, tmp_path, matrix=staff_only_approve_matrix())[
+        ("POST", "/refunds/{refund_id}/approve", "owner")
+    ]
+    assert owner["status"] == "UNKNOWN"  # was BREACH: the answer only echoed their own MARKER
+    assert owner["secret_found"] is False
+
+
+# --- 4. APIRouter prefixes and 5. Depends(get_db) is not a login ------------------------------------
+def write_repo(tmp_path: Path, files: dict[str, str]) -> Path:
+    for name, text in files.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(textwrap.dedent(text), encoding="utf-8")
+    return tmp_path
+
+
+def facts_by_route(facts: dict[str, Any]) -> dict[tuple[str, str], dict]:
+    return {(r["method"], r["route"]): r for r in facts["routes"]}
+
+
+def test_router_prefixes_are_followed_across_files_and_nested_routers(tmp_path) -> None:
+    repo = write_repo(tmp_path / "repo", {
+        "app/main.py": """
+            from fastapi import FastAPI, APIRouter, Depends, Header, HTTPException
+            from pydantic import BaseModel
+            from .routers import notes
+            from .routers.admin import router as admin_router
+
+            app = FastAPI()
+            api = APIRouter(prefix="/api")
+
+            class Note(BaseModel):
+                id: int
+                owner_id: int
+                text: str
+
+            def get_current_user(authorization: str = Header(None)):
+                if not authorization:
+                    raise HTTPException(401)
+                return 1
+
+            @app.get("/health")
+            def health():
+                return {}
+
+            @api.get("/ping")
+            def ping(user=Depends(get_current_user)):
+                return {}
+
+            api.include_router(notes.router, prefix="/v1")
+            app.include_router(api)
+            app.include_router(admin_router, prefix="/admin")
+        """,
+        "app/routers/__init__.py": "",
+        "app/routers/notes.py": """
+            from fastapi import APIRouter, Depends
+            from ..main import get_current_user
+
+            router = APIRouter(prefix="/notes", dependencies=[Depends(get_current_user)])
+
+            @router.get("/{note_id}")
+            def read_note(note_id: int):
+                return {}
+        """,
+        "app/routers/admin.py": """
+            from fastapi import APIRouter, Depends
+
+            router = APIRouter()
+
+            def require_admin():
+                return True
+
+            @router.get("/notes")
+            def all_notes(ok=Depends(require_admin)):
+                return []
+        """,
+    })
+    facts = extract_from_repo(str(repo), output_file=str(tmp_path / "facts.json"))
+    routes = facts_by_route(facts)
+    assert ("GET", "/health") in routes
+    assert ("GET", "/api/ping") in routes
+    note = routes[("GET", "/api/v1/notes/{note_id}")]  # app <- /api <- /v1 <- /notes
+    assert note["object"] == "Note" and note["path_params"] == ["note_id"]
+    assert note["requires_auth"] is True and "get_current_user" in note["guards"]  # router dependency
+    assert ("GET", "/admin/notes") in routes
+    assert not any(r["route"] in ("/ping", "/notes/{note_id}", "/{note_id}") for r in facts["routes"])
+
+
+def test_only_a_check_of_the_caller_means_login_required(tmp_path) -> None:
+    repo = write_repo(tmp_path / "repo", {
+        "main.py": """
+            from fastapi import FastAPI, Depends, Header, HTTPException
+            from pydantic import BaseModel
+
+            app = FastAPI()
+
+            class Post(BaseModel):
+                id: int
+                author_id: int
+                text: str
+
+            def get_db():
+                return None
+
+            def whoami(x_session: str = Header(None)):
+                if x_session is None:
+                    raise HTTPException(status_code=401)
+                return 1
+
+            def get_current_user():
+                return 1
+
+            @app.get("/posts/{post_id}")
+            def public_post(post_id: int, db=Depends(get_db)):
+                return {}
+
+            @app.delete("/posts/{post_id}")
+            def delete_post(post_id: int, me=Depends(whoami), db=Depends(get_db)):
+                return {}
+
+            @app.post("/posts")
+            def create_post(user=Depends(get_current_user)):
+                return {}
+        """,
+    })
+    routes = facts_by_route(extract_from_repo(str(repo), output_file=str(tmp_path / "facts.json")))
+    assert routes[("GET", "/posts/{post_id}")]["requires_auth"] is False  # only a DB session
+    assert routes[("GET", "/posts/{post_id}")]["guards"] == ["get_db"]  # still listed as a fact
+    assert routes[("DELETE", "/posts/{post_id}")]["requires_auth"] is True  # answers 401 itself
+    assert routes[("POST", "/posts")]["requires_auth"] is True  # by its name
+
+
+def test_public_route_is_allowed_for_everyone_unless_the_object_is_owned() -> None:
+    facts = {
+        "models": [
+            {"name": "Post", "fields": ["id", "author_id", "text"], "ownership_field": "author_id"},
+            {"name": "Receipt", "fields": ["id", "user_id", "total"], "ownership_field": "user_id"},
+        ],
+        "routes": [
+            route("/posts/{post_id}", "GET", "Post", owner_field="author_id", guards=("get_db",)) | {"requires_auth": False},
+            route("/receipts/{receipt_id}", "GET", "Receipt", owner_field="user_id", guards=()),
+        ],
+    }
+    cells = {(c["object"], c["role"]): c for c in infer_intended_matrix_heuristic(facts)}
+    for role in ("owner", "other", "anon"):
+        assert cells[("Post", role)]["intended"] == "ALLOW"  # a public blog post: no red cell
+    assert cells[("Receipt", "other")]["intended"] == "DENY"  # owned by a user: still private
+    assert cells[("Receipt", "anon")]["intended"] == "DENY"
+    assert cells[("Receipt", "anon")]["reason"].startswith("[verify]")
+
+
+def test_admin_path_under_a_router_prefix_is_still_admin_only() -> None:
+    facts = {
+        "models": [{"name": "Note", "fields": ["id", "owner_id"], "ownership_field": "owner_id"}],
+        "routes": [route("/api/v1/admin/notes", "GET", "Note")],
+    }
+    cells = {c["role"]: c["intended"] for c in infer_intended_matrix_heuristic(facts)}
+    assert cells == {"owner": "DENY", "other": "DENY", "admin": "ALLOW", "anon": "DENY"}
+
+
+def test_matrix_check_never_denies_a_user_what_anon_may_do() -> None:
+    facts = {
+        "models": [{"name": "Post", "fields": ["id", "author_id"], "ownership_field": "author_id"}],
+        "routes": [route("/posts/{post_id}", "GET", "Post", owner_field="author_id", guards=()) | {"requires_auth": False}],
+    }
+    cells = infer_intended_matrix_heuristic(facts)
+    for cell in cells:
+        cell["intended"] = "DENY" if cell["role"] == "other" else "ALLOW"  # what an LLM might say
+    checked = {c["role"]: c for c in validate_intended_matrix(cells, facts=facts)}
+    assert checked["other"]["intended"] == "ALLOW"
+
+
+# --- 6. a wrong path answering 404 ------------------------------------------------------------------
+def test_404_on_a_wrong_path_is_unknown_not_safe(tmp_path) -> None:
+    """facts.json names /notes..., the app serves the reads under /api (a missed prefix)."""
+    app, current_user = base_app()
+    notes: dict[int, dict] = {}
+
+    class NoteIn(BaseModel):
+        text: str
+
+    @app.post("/notes")
+    def create(body: NoteIn, uid: int = Depends(current_user)):
+        note = {"id": len(notes) + 1, "owner_id": uid, "text": body.text}
+        notes[note["id"]] = note
+        return note
+
+    @app.get("/api/notes/{note_id}")
+    def read(note_id: int, uid: int = Depends(current_user)):
+        return notes[note_id]  # hole, but Snitch calls the wrong path
+
+    @app.get("/api/admin/notes")
+    def everything(uid: int = Depends(current_user)):
+        return list(notes.values())  # hole
+
+    facts = {
+        "app": {"framework": "fastapi", "entry": "app.py"},
+        "models": [{"name": "Note", "fields": ["id", "owner_id", "text"], "ownership_field": "owner_id"}],
+        "routes": [
+            route("/notes", "POST", "Note", request_model="NoteIn"),
+            route("/notes/{note_id}", "GET", "Note"),
+            route("/admin/notes", "GET", "Note"),
+        ],
+    }
+    cells = scan(app, facts, tmp_path)
+    for role in ("other", "anon"):
+        by_id = cells[("GET", "/notes/{note_id}", role)]
+        assert by_id["http_status"] == 404 and by_id["status"] == "UNKNOWN", role
+        assert "path is probably wrong" in by_id["unknown_reason"]
+    for role in ("owner", "other", "anon"):
+        listing = cells[("GET", "/admin/notes", role)]
+        assert listing["http_status"] == 404 and listing["status"] == "UNKNOWN", role
+
+
+# --- 7. wrong --tokens ------------------------------------------------------------------------------
+def test_wrong_tokens_stop_the_scan_with_a_clear_message(tmp_path) -> None:
+    with pytest.raises(ProvisionError, match="userA token was not accepted"):
+        scan(refunds_app(True), REFUND_FACTS, tmp_path, tokens=["userA=wrong", "userB=wrong"])
+
+
+def test_expired_token_gives_grey_cells_not_green(tmp_path) -> None:
+    """A token that stops working after planting (expired): 401 says nothing about the rule."""
+    app, current_user = base_app()
+
+    @app.get("/admin/stats")
+    def stats(authorization: str | None = Header(default=None)):
+        raise HTTPException(status_code=401)  # every token is refused here
+
+    facts = {
+        "app": {"framework": "fastapi", "entry": "app.py"},
+        "models": [{"name": "Stat", "fields": ["id", "total"], "ownership_field": None}],
+        "routes": [route("/admin/stats", "GET", "Stat", owner_field=None)],
+    }
+    cells = scan(app, facts, tmp_path)
+    for role in ("owner", "other"):
+        assert cells[("GET", "/admin/stats", role)]["status"] == "UNKNOWN"
+        assert "login token" in cells[("GET", "/admin/stats", role)]["unknown_reason"]
+    assert cells[("GET", "/admin/stats", "anon")]["status"] == "SAFE"
+
+
+# --- 8. one fix per role and 9. a clear --matrix error -------------------------------------------
+def test_owner_and_other_on_the_same_route_get_their_own_fix() -> None:
+    facts = {
+        "routes": [{"route": "/notes/{id}/publish", "method": "POST", "object": "Note",
+                    "ownership_field": "owner_id", "guards": ["current_user"]}],
+        "models": [{"name": "Note", "fields": ["id", "owner_id"], "ownership_field": "owner_id"}],
+    }
+    base = {"object": "Note", "action": "publish", "route": "/notes/{id}/publish", "method": "POST",
+            "intended": "DENY", "status": "BREACH", "breach": True}
+    other = {**base, "role": "other", "poc": {"curl": "", "response": "", "fix": ""}}
+    owner = {**base, "role": "owner", "poc": {"curl": "", "response": "", "fix": ""}}
+    populate_fixes([other, owner], facts=facts)
+    assert other["poc"]["fix"].startswith("Add an owner check")
+    assert owner["poc"]["fix"].startswith("Require admin role")
+
+
+def test_unreadable_saved_matrix_names_the_file(tmp_path) -> None:
+    bad = tmp_path / "matrix.json"
+    bad.write_text("not json", encoding="utf-8")
+    with pytest.raises(InferenceError, match="matrix.json"):
+        load_intended_matrix(str(bad))
+    with pytest.raises(InferenceError, match="missing.json"):
+        load_intended_matrix(str(tmp_path / "missing.json"))
+
+
+def test_results_json_and_live_done_event_name_the_real_output_file(tmp_path) -> None:
+    events: list[dict] = []
+    out = tmp_path / "elsewhere" / "results.json"
+    with TestClient(refunds_app(True)) as client:
+        run_engine(output_file=str(out), client=client, facts=REFUND_FACTS,
+                   intended_matrix=infer_intended_matrix_heuristic(REFUND_FACTS), on_event=events.append)
+    done = [e for e in events if e["type"] == "done"][0]
+    assert done["results_file"] == str(out)
+    assert json.loads(out.read_text(encoding="utf-8"))

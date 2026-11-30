@@ -1,8 +1,9 @@
-"""A shop API with holes placed where Snitch's built-in rules are blind.
+"""A shop API with holes placed where Snitch's built-in rules are (mostly) blind.
 
 The built-in rules only know owner_id / user_id / tenant_id as "whose is it", only treat
-routes with "admin" in them as admin-only, and allow anything that needs no login.
-Each hole below hides in one of those gaps:
+routes with "admin" in them as admin-only, and let the owner do anything with their own
+object. Holes 1, 2 and 4 hide in those gaps; the rules catch hole 3, because a receipt
+has user_id and so stays private even on a route that asks for no login.
 
   1. GET  /orders/{order_id}            owner field is `customer_id` (unknown to the rules):
                                         any customer can read anyone's order.

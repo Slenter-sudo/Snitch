@@ -48,14 +48,16 @@ def test_deny_403_without_secret_is_safe() -> None:
     )
 
 
-def test_deny_200_without_secret_is_safe() -> None:
+def test_deny_200_without_secret_is_unknown() -> None:
+    # 200 without the planted secret proves nothing: the app may have handed the object
+    # over in a shape we cannot see. It stays grey, never green.
     assert (
         get_verdict(
             status_code=200,
             response_body="[]",
             secret=SECRET_MARKER,
         )
-        == "SAFE"
+        == "UNKNOWN"
     )
 
 
@@ -810,6 +812,14 @@ def test_run_engine_marks_put_200_and_unprovisioned_objects_as_unknown() -> None
         ],
         "routes": [
             {
+                "route": "/invoices",
+                "method": "POST",
+                "object": "Invoice",
+                "path_params": [],
+                "requires_auth": True,
+                "ownership_field": "owner_id",
+            },
+            {
                 "route": "/invoices/{id}",
                 "method": "PUT",
                 "object": "Invoice",
@@ -838,7 +848,9 @@ def test_run_engine_marks_put_200_and_unprovisioned_objects_as_unknown() -> None
                 facts=custom_facts,
             )
 
-    put_other = next(r for r in results if r["object"] == "Invoice" and r["role"] == "other")
+    put_other = next(
+        r for r in results if r["object"] == "Invoice" and r["method"] == "PUT" and r["role"] == "other"
+    )
     assert put_other["status"] == "UNKNOWN"
     assert put_other["http_status"] == 200
     assert put_other["breach"] is False

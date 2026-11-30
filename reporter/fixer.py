@@ -325,7 +325,7 @@ def suggest_fix_heuristic(
     is_role_or_admin_bfla = (
         action == "update_role"
         or route.rstrip("/").endswith("/role")
-        or route.startswith("/admin")
+        or llm_agent.is_admin_path(route)
         or any("admin" in g.lower() for g in guards)
         or (not ownership_field and not ownership_parent)
     )
@@ -617,8 +617,9 @@ class FixSession:
 
         method = str(result.get("method", "")).upper()
         route = str(result.get("route", ""))
-        role_kind = "anon" if str(result.get("role", "")) == "anon" else "auth"
-        cache_key = (method, route, role_kind)
+        # One fix per role: a red "owner" cell needs a role check, a red "other" cell on the
+        # same route an owner check, a red "anon" cell a login check.
+        cache_key = (method, route, str(result.get("role", "")))
 
         with self._lock:
             if cache_key in self._cache:
