@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import sys
 from collections.abc import Iterable
 from dataclasses import replace
@@ -882,7 +883,9 @@ def _execute_cell(
     other_acc = session.accounts.get("other")
     if target_obj is not None:
         cell_secret = target_obj.secret
-    elif cell["object"] == "User":
+    elif cell["object"] == "User" and not getattr(session, "injected_tokens", False):
+        # With --tokens the accounts' emails are placeholders that never appear in a reply,
+        # so there is nothing to look for: the cell stays UNKNOWN instead of a false SAFE.
         canary_acc = other_acc if role == "owner" else owner_acc
         cell_secret = canary_acc.email if canary_acc is not None and canary_acc.email else ""
     else:
@@ -957,7 +960,14 @@ def _execute_cell(
                 base_url=normalized_url,
                 client=active_client,
             )
-            object_changed = verify_resp["status"] == 404
+            # 404: gone, so the delete worked. 200: still there. Anything else (e.g. 405,
+            # no GET on this path) proves nothing, so the cell stays UNKNOWN, never SAFE.
+            if verify_resp["status"] == 404:
+                object_changed = True
+            elif verify_resp["status"] == 200:
+                object_changed = False
+            else:
+                object_changed = None
         else:
             object_changed = None
 
@@ -1093,6 +1103,15 @@ def run_engine(
             ):
                 return unknown_result(cell, missing_object_reason(obj_name or "object"))
             if (
+                len(re.findall(r"\{[^{}]+\}", str(cell.get("route", "")))) > 1
+                and not _is_role_bfla_cell(cell)
+            ):
+                # Only one planted id is known; filling every {param} with it would hit
+                # a wrong path, and the 404 would look SAFE.
+                return unknown_result(
+                    cell, "the route has more than one id in its path; Snitch can fill only one"
+                )
+            if (
                 method == "DELETE"
                 and str(cell.get("intended", "")).upper() == "ALLOW"
                 and cell.get("role") in ("owner", "admin")
@@ -1183,7 +1202,6 @@ def run_engine(
 
 
 run_hardcoded_engine = run_engine
-run_herdcoded_engine = run_engine
 
 
 if __name__ == "__main__":

@@ -50,6 +50,10 @@ IGNORED_REPO_DIRS = {
 }
 
 
+class ExtractionError(RuntimeError):
+    """No FastAPI app could be found or read in the given repository."""
+
+
 def _extract_model_fields(model_cls: type) -> list[str]:
     """Extract field names from SQLAlchemy, Pydantic, dataclass, or plain Python classes."""
     table = getattr(model_cls, "__table__", None)
@@ -991,7 +995,7 @@ def _ast_extract_from_candidate(
 def extract_from_repo(
     repo_path: str, output_file: str = "output/facts.json"
 ) -> dict[str, Any]:
-    """Discover a FastAPI app in repo_path statically via AST or fall back to the mock target."""
+    """Discover a FastAPI app in repo_path statically via AST; raise ExtractionError if none."""
     repo_abs = os.path.abspath(repo_path)
     candidates: list[str] = []
 
@@ -1017,13 +1021,11 @@ def extract_from_repo(
         if facts is not None:
             return facts
 
-    print("Warning: no FastAPI target found in repository, falling back to built-in mock target")
-    mock_app, mock_models, mock_entry = build_mock_target()
-    return extract_routes_to_facts(
-        mock_app,
-        output_file=output_file,
-        models=mock_models,
-        entry=mock_entry,
+    # Never fall back to a built-in sample app here: the scan would then report on routes
+    # that do not exist in the scanned code. build_mock_target() stays for tests.
+    raise ExtractionError(
+        f"no FastAPI app found in {repo_abs} (looked for a .py file that calls FastAPI()); "
+        "check the --repo path"
     )
 
 

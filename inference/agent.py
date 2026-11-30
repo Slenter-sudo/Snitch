@@ -424,6 +424,12 @@ def validate_intended_matrix(
             row = row_by_key.get((cell["object"], cell["action"]))
             if row is None:
                 continue
+            if cell["route"] != row["route"] or cell["method"] != row["method"]:
+                # The engine sends requests to the cell's route, so it must be the real one.
+                raise InferenceError(
+                    f"Cell for object={cell['object']}, action={cell['action']} has "
+                    f"{cell['method']} {cell['route']}, but the code has {row['method']} {row['route']}."
+                )
             cap: float | None = None
             if row.get("ownership_parent") and cell["role"] in ("owner", "other"):
                 cap = 0.65 if cell["role"] == "owner" else 0.60

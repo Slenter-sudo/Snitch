@@ -137,9 +137,9 @@ def run_scan(args: argparse.Namespace, feed: LiveFeed | None = None) -> bool:
     matrix_path = os.path.join(args.output, "intended_matrix.json")
     results_path = os.path.join(args.output, "results.json")
 
-    status("Reading the code")
-    extract_from_repo(args.repo, output_file=facts_path)
     try:
+        status("Reading the code")
+        extract_from_repo(args.repo, output_file=facts_path)
         status("Deciding who should be allowed to do what")
         infer_intended_matrix(facts_path, output_file=matrix_path)
         results = run_engine(
