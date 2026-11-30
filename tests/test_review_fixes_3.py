@@ -490,7 +490,7 @@ def test_404_on_a_wrong_path_is_unknown_not_safe(tmp_path) -> None:
 # --- 7. wrong --tokens ------------------------------------------------------------------------------
 def test_wrong_tokens_stop_the_scan_with_a_clear_message(tmp_path) -> None:
     with pytest.raises(ProvisionError, match="userA token was not accepted"):
-        scan(refunds_app(True), REFUND_FACTS, tmp_path, tokens=["userA=wrong", "userB=wrong"])
+        scan(refunds_app(True), REFUND_FACTS, tmp_path, tokens=["userA=wrong-a", "userB=wrong-b"])
 
 
 def test_expired_token_gives_grey_cells_not_green(tmp_path) -> None:
@@ -749,3 +749,185 @@ def test_get_user_db_alone_does_not_make_a_route_need_login(tmp_path) -> None:
     })
     routes = facts_by_route(extract_from_repo(str(repo), output_file=str(tmp_path / "facts.json")))
     assert routes[("GET", "/stats")]["requires_auth"] is False
+
+
+# --- review round 4: soft delete, role in the token, owner 404, one account twice ------------
+class ItemIn(BaseModel):
+    text: str
+
+
+def items_app(delete_shows_flag: bool) -> FastAPI:
+    """DELETE /items/{id} has no owner check and only marks the item as deleted (soft delete)."""
+    app, current_user = base_app()
+    items: dict[int, dict] = {}
+
+    def shown(item: dict) -> dict:
+        return {k: v for k, v in item.items() if delete_shows_flag or k != "deleted"}
+
+    @app.post("/items")
+    def create(body: ItemIn, uid: int = Depends(current_user)):
+        item = {"id": len(items) + 1, "owner_id": uid, "text": body.text, "deleted": False}
+        items[item["id"]] = item
+        return shown(item)
+
+    @app.get("/items/{item_id}")
+    def read(item_id: int, uid: int = Depends(current_user)):
+        item = items[item_id]
+        if item["owner_id"] != uid:
+            raise HTTPException(status_code=403)
+        return shown(item)
+
+    @app.delete("/items/{item_id}")
+    def remove(item_id: int, uid: int = Depends(current_user)):
+        items[item_id]["deleted"] = True  # hole: anyone may soft-delete any item
+        return {"ok": True}
+
+    return app
+
+
+ITEM_FACTS = {
+    "app": {"framework": "fastapi", "entry": "app.py"},
+    "models": [{"name": "Item", "fields": ["id", "owner_id", "text"], "ownership_field": "owner_id"}],
+    "routes": [
+        route("/items", "POST", "Item", request_model="ItemIn"),
+        route("/items/{item_id}", "GET", "Item"),
+        route("/items/{item_id}", "DELETE", "Item"),
+    ],
+}
+
+
+def test_soft_delete_by_another_user_is_red_when_the_flag_shows(tmp_path) -> None:
+    cell = scan(items_app(delete_shows_flag=True), ITEM_FACTS, tmp_path)[
+        ("DELETE", "/items/{item_id}", "other")
+    ]
+    assert cell["status"] == "BREACH"  # was SAFE: "the owner can still read it"
+
+
+def test_soft_delete_whose_flag_is_hidden_is_grey_not_green(tmp_path) -> None:
+    cell = scan(items_app(delete_shows_flag=False), ITEM_FACTS, tmp_path)[
+        ("DELETE", "/items/{item_id}", "other")
+    ]
+    assert cell["http_status"] == 200 and cell["status"] == "UNKNOWN"
+
+
+class RoleIn(BaseModel):
+    role: str
+
+
+def jwt_role_app(put_changes_role: bool = True, put_checks_admin: bool = False) -> FastAPI:
+    """Like a JWT: the role is copied into the token at login and never looked up again."""
+    app = FastAPI()
+    users: dict[int, dict] = {}
+    tokens: dict[str, tuple[int, str]] = {}  # token -> (user id, role AT LOGIN TIME)
+
+    def caller(authorization: str | None = Header(default=None)) -> tuple[int, str]:
+        claims = tokens.get((authorization or "").removeprefix("Bearer ").strip())
+        if claims is None:
+            raise HTTPException(status_code=401)
+        return claims
+
+    @app.post("/signup")
+    def signup(body: Creds):
+        uid = len(users) + 1
+        users[uid] = {"id": uid, "email": body.email, "password": body.password, "role": "user"}
+        return {"id": uid, "email": body.email}
+
+    @app.post("/login")
+    def login(body: Creds):
+        for user in users.values():
+            if user["email"] == body.email and user["password"] == body.password:
+                token = secrets.token_hex(8)
+                tokens[token] = (user["id"], user["role"])
+                return {"access_token": token}
+        raise HTTPException(status_code=401)
+
+    @app.put("/users/{user_id}/role")
+    def set_role(user_id: int, body: RoleIn, me: tuple[int, str] = Depends(caller)):
+        if put_checks_admin and me[1] != "admin":
+            raise HTTPException(status_code=403)
+        if put_changes_role:
+            users[user_id]["role"] = body.role  # BFLA: no admin check
+        return {"ok": True}  # the answer does not show the role
+
+    @app.get("/admin/users")
+    def all_users(me: tuple[int, str] = Depends(caller)):
+        if me[1] != "admin":  # the role comes from the token
+            raise HTTPException(status_code=403)
+        return [{"id": u["id"], "email": u["email"]} for u in users.values()]
+
+    return app
+
+
+USER_FACTS = {
+    "app": {"framework": "fastapi", "entry": "app.py"},
+    "models": [{"name": "User", "fields": ["id", "email", "role"], "ownership_field": None}],
+    "routes": [
+        route("/users/{user_id}/role", "PUT", "User", owner_field=None, request_model="RoleIn",
+              guards=("caller",)),
+        route("/admin/users", "GET", "User", owner_field=None, guards=("caller",)),
+    ],
+}
+
+
+def test_user_making_itself_admin_is_red_when_the_role_lives_in_the_token(tmp_path) -> None:
+    cells = scan(jwt_role_app(), USER_FACTS, tmp_path)
+    for role in ("owner", "other"):
+        assert cells[("PUT", "/users/{user_id}/role", role)]["status"] == "BREACH", role  # was SAFE
+
+
+def test_role_request_that_changes_nothing_is_green_with_a_fresh_token(tmp_path) -> None:
+    cells = scan(jwt_role_app(put_changes_role=False), USER_FACTS, tmp_path)
+    assert cells[("PUT", "/users/{user_id}/role", "other")]["status"] == "SAFE"
+    cells = scan(jwt_role_app(put_checks_admin=True), USER_FACTS, tmp_path)
+    assert cells[("PUT", "/users/{user_id}/role", "other")]["status"] == "SAFE"
+
+
+def test_owner_404_on_a_wrong_path_is_grey(tmp_path) -> None:
+    """facts.json names POST /refunds/{id}/close, which the app does not have."""
+    facts = {**REFUND_FACTS, "routes": [
+        *REFUND_FACTS["routes"],
+        route("/refunds/{refund_id}/close", "POST", "Refund", owner_field="user_id"),
+    ]}
+    cells = infer_intended_matrix_heuristic(facts)
+    for cell in cells:
+        if cell["action"] == "close":
+            cell["intended"] = "ALLOW" if cell["role"] == "admin" else "DENY"
+    results = scan(refunds_app(True), facts, tmp_path, matrix=validate_intended_matrix(cells, facts=facts))
+    for role in ("owner", "other"):
+        cell = results[("POST", "/refunds/{refund_id}/close", role)]
+        assert cell["http_status"] == 404 and cell["status"] == "UNKNOWN", role  # owner was SAFE
+
+
+def _tokens_for(client: TestClient, email: str, logins: int) -> list[str]:
+    client.post("/signup", json={"email": email, "password": "pw"})
+    return [
+        client.post("/login", json={"email": email, "password": "pw"}).json()["token"]
+        for _ in range(logins)
+    ]
+
+
+def _scan_with_tokens(client: TestClient, tmp_path: Path, owner_token: str, other_token: str) -> list[dict]:
+    return run_engine(
+        output_file=str(tmp_path / "results.json"),
+        client=client,
+        facts=REFUND_FACTS,
+        intended_matrix=infer_intended_matrix_heuristic(REFUND_FACTS),
+        tokens=[f"userA={owner_token}", f"userB={other_token}"],
+    )
+
+
+def test_the_same_token_twice_is_refused(tmp_path) -> None:
+    with TestClient(refunds_app(True)) as client:
+        (token,) = _tokens_for(client, "a@x.test", 1)
+        with pytest.raises(ProvisionError, match="same token"):
+            _scan_with_tokens(client, tmp_path, token, token)
+
+
+def test_two_tokens_of_one_account_are_refused(tmp_path) -> None:
+    with TestClient(refunds_app(True)) as client:
+        first, second = _tokens_for(client, "a@x.test", 2)
+        with pytest.raises(ProvisionError, match="same account"):
+            _scan_with_tokens(client, tmp_path, first, second)
+        (third,) = _tokens_for(client, "b@x.test", 1)
+        results = _scan_with_tokens(client, tmp_path, first, third)
+        assert not any(r["breach"] for r in results)  # two real users: no false red

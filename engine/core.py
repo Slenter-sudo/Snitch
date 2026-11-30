@@ -40,6 +40,7 @@ from provisioner.core import (
     PlantedObject,
     ProvisionError,
     fresh_user,
+    login,
     new_marker,
     new_probe,
     provision,
@@ -572,49 +573,86 @@ def _collect_role_verification_routes(
     return candidates
 
 
+def _admin_only_get_routes(all_cells: list[dict[str, Any]] | None) -> set[str]:
+    """GET routes without an id that the matrix gives to admin and refuses to "other"."""
+    def routes(role: str, intended: str) -> set[str]:
+        return {
+            str(c.get("route", ""))
+            for c in all_cells or []
+            if str(c.get("method", "")).upper() == "GET"
+            and c.get("role") == role
+            and str(c.get("intended", "")).upper() == intended
+            and "{" not in str(c.get("route", ""))
+        }
+
+    return routes("admin", "ALLOW") & routes("other", "DENY")
+
+
 def _verify_role_change_via_get(
     cell: dict[str, Any],
     session: Any,
-    user_or_token: Any,
+    target: Any,
     target_id: int,
     normalized_url: str,
     active_client: httpx.Client,
     all_cells: list[dict[str, Any]] | None = None,
 ) -> bool | None:
-    """Verify with a separate GET request whether target_id actually has role 'admin'."""
-    verifier = session.accounts.get("admin") or user_or_token
+    """Check whether target_id really became 'admin' after the role-change request.
+
+    1. As the admin (if logged in): read the user (or the user list) and look at its role.
+    2. Otherwise as the changed user itself, after logging in AGAIN. Many apps put the
+       role into the token (a JWT): the token from before the change still says "user",
+       so an admin route refuses it even when the role in the database is now "admin".
+       A fresh login gets a token with the current role.
+    True: the role is admin now (read back, or the fresh token opens an admin-only route).
+    False: proven unchanged (read back as not admin, or the FRESH token is refused 403 on
+        an admin-only route). Anything an old token says proves nothing.
+    None: no way to tell.
+    """
     candidates = _collect_role_verification_routes(cell, all_cells)
-    saw_admin_forbidden = False
+    admin_only = _admin_only_get_routes(all_cells)
 
-    for candidate_path in candidates:
-        has_param = "{" in candidate_path
-        verify_resp = send(
-            token=verifier,
-            method="GET",
-            path=candidate_path,
-            object_id=target_id if has_param else None,
-            base_url=normalized_url,
-            client=active_client,
-        )
-        if verify_resp["status"] == 200:
-            try:
-                parsed = json.loads(verify_resp["body"])
-            except (ValueError, TypeError):
-                parsed = None
-            found_role = _extract_role_from_user_payload(parsed, target_id)
-            if found_role is not None:
-                return found_role == "admin"
-        elif (
-            verify_resp["status"] == 403
-            and not has_param
-            and verifier is user_or_token
-            and user_or_token is not None
-        ):
-            saw_admin_forbidden = True
+    def look(token: Any, use_access: bool) -> bool | None:
+        refused = False
+        for candidate_path in candidates:
+            has_param = "{" in candidate_path
+            verify_resp = send(
+                token=token,
+                method="GET",
+                path=candidate_path,
+                object_id=target_id if has_param else None,
+                base_url=normalized_url,
+                client=active_client,
+            )
+            if verify_resp["status"] == 200:
+                try:
+                    parsed = json.loads(verify_resp["body"])
+                except (ValueError, TypeError):
+                    parsed = None
+                found_role = _extract_role_from_user_payload(parsed, target_id)
+                if found_role is not None:
+                    return found_role == "admin"
+                if use_access and candidate_path in admin_only:
+                    return True  # the fresh token opens a route only admins may open
+            elif verify_resp["status"] == 403 and use_access and candidate_path in admin_only:
+                refused = True
+        return False if refused else None
 
-    if saw_admin_forbidden:
-        return False
-    return None
+    admin = session.accounts.get("admin")
+    if admin is not None:
+        found = look(admin, use_access=False)
+        if found is not None:
+            return found
+
+    email = getattr(target, "email", None)
+    password = getattr(target, "password", None)
+    if not email or not password:
+        return None
+    try:
+        fresh = login(active_client, email, password, getattr(target, "role", "other"))
+    except (ProvisionError, httpx.HTTPError):
+        return None
+    return look(fresh, use_access=True)
 
 
 def _no_throwaway_user() -> dict[str, Any]:
@@ -653,6 +691,7 @@ def _execute_role_bfla_cell(
         if actor is None:
             return _no_throwaway_user(), False, "", ""
         user_or_token = actor
+        target_acc = actor  # the user makes itself admin
         target_id = actor.user_id
     elif role == "admin":
         user_or_token = session.accounts.get("admin")
@@ -683,7 +722,7 @@ def _execute_role_bfla_cell(
         object_changed = _verify_role_change_via_get(
             cell=cell,
             session=session,
-            user_or_token=user_or_token,
+            target=target_acc,
             target_id=target_id,
             normalized_url=normalized_url,
             active_client=active_client,
@@ -955,11 +994,7 @@ def _execute_cell(
     read_route = _find_read_route(cell, all_cells, facts) if is_write_method(method) else None
     # How the object looks before the write (read twice: fields that differ between the two
     # reads, like a view counter or a timestamp, are ignored when comparing afterwards).
-    before = (
-        _snapshot(read_route, target_obj, owner_acc, normalized_url, active_client)
-        if method != "DELETE"
-        else None
-    )
+    before = _snapshot(read_route, target_obj, owner_acc, normalized_url, active_client)
     # PUT / PATCH always carry a body; a POST like /orders/{id}/items only when facts.json
     # says it takes one (POST /refunds/{id}/approve takes none).
     takes_body = method in ("PUT", "PATCH") or (
@@ -1127,21 +1162,32 @@ def _verify_write(
 ) -> bool | None:
     """After an accepted write, check whether the object really changed.
 
-    True: proven changed. DELETE: the owner now gets 404. Other writes: the owner's read
-        shows the PROBE word, or a field differs from the read before the write, or the
-        write's own answer shows a value we sent in a field the read never shows.
-    False: proven unchanged. Only for DELETE: the object is still there.
+    True: proven changed. DELETE: the owner now gets 404 / 410, or a field differs from the
+        read before (a soft delete: deleted=true, deleted_at, status="deleted"). Other
+        writes: the owner's read shows the PROBE word, or a field differs from the read
+        before the write, or the write's own answer shows a value we sent in a field the
+        read never shows.
     None: not proven either way, which the oracle turns into UNKNOWN, never SAFE. That
-        includes "the read does not show the PROBE word": the app may simply not show
-        that field.
+        includes "the read does not show the PROBE word" (the app may not show that field)
+        and "after the DELETE the object reads the same" (a soft delete may only hide it
+        from lists, with a flag the read does not show). An accepted write is never
+        proven harmless, so this never returns False.
     """
     if method == "DELETE":
         if read_route is None or owner is None:
             return None
-        status = _read_as(owner, read_route, target_obj, normalized_url, active_client)["status"]
-        if status == 404:
+        reply = _read_as(owner, read_route, target_obj, normalized_url, active_client)
+        if reply["status"] in (404, 410):
             return True
-        return False if status == 200 else None
+        after = _json_dict(reply)
+        if after is not None and before is not None:
+            snapshot, volatile = before
+            if any(
+                key not in volatile and after.get(key, value) != value
+                for key, value in snapshot.items()
+            ) or any(key not in snapshot and key not in volatile for key in after):
+                return True  # e.g. "deleted": true or a new "deleted_at" field
+        return None
 
     shown_by_read: set[str] = set()
     if read_route is not None and owner is not None:
@@ -1397,32 +1443,38 @@ def run_engine(
             if (
                 result["status"] == "SAFE"
                 and result["http_status"] == 404
-                and cell["role"] != "owner"
                 and "{" in str(cell.get("route", ""))
                 and not _is_role_bfla_cell(cell)
             ):
                 # A 404 is a refusal only if the path is right and the object is there. If
                 # its owner gets 404 on the same path too, the path is wrong (a missing router
-                # prefix, say): nothing proven. For a write the owner sends the same method
-                # without a body: on this cell's own fresh copy of the object, so nothing
-                # shared is touched. A real path answers 2xx, 403 or 422 then, never 404.
-                target = cell_session.objects.get(obj_name)
-                owner = session.accounts.get("owner")
-                if target is not None and owner is not None:
-                    check = send(
-                        token=owner,
-                        method=method,
-                        path=cell["route"],
-                        object_id=target,
-                        base_url=normalized_url,
-                        client=active_client,
-                    )
-                    if check["status"] == 404:
-                        result["status"] = "UNKNOWN"
-                        result["unknown_reason"] = (
-                            "its owner gets 404 on this path too, so the path is probably "
-                            "wrong (for example a missing router prefix)"
+                # prefix, say): nothing proven. An "owner" cell already IS the owner asking
+                # for their own object, so its 404 says exactly that. For the other roles the
+                # owner sends the same method (a write without a body, on this cell's own
+                # fresh copy of the object, so nothing shared is touched). A real path
+                # answers 2xx, 403 or 422 then, never 404.
+                if cell["role"] == "owner":
+                    owner_got_404 = True
+                else:
+                    owner_got_404 = False
+                    target = cell_session.objects.get(obj_name)
+                    owner = session.accounts.get("owner")
+                    if target is not None and owner is not None:
+                        check = send(
+                            token=owner,
+                            method=method,
+                            path=cell["route"],
+                            object_id=target,
+                            base_url=normalized_url,
+                            client=active_client,
                         )
+                        owner_got_404 = check["status"] == 404
+                if owner_got_404:
+                    result["status"] = "UNKNOWN"
+                    result["unknown_reason"] = (
+                        "its owner gets 404 on this path too, so the path is probably "
+                        "wrong (for example a missing router prefix)"
+                    )
             return result
 
         emit({"type": "plan", "cells": [_plan_entry(c) for c in cells]})

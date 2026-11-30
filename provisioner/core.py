@@ -582,6 +582,11 @@ def provision(
 
     parsed_tokens = resolve_tokens(tokens=tokens, tokens_file=tokens_file)
     if parsed_tokens is not None:
+        if parsed_tokens["owner"] == parsed_tokens["other"]:
+            raise ProvisionError(
+                "userA and userB have the same token: give two different users, "
+                "or every 'other' cell would be the owner reading their own data"
+            )
         session = Session(run_id=run_id or new_run_id(), injected_tokens=True)
         session.accounts["owner"] = Account(
             role="owner",
@@ -662,6 +667,16 @@ def provision(
 
     if len({seed.secret for seed in session.seeds}) != len(session.seeds):
         raise ProvisionError("two planted secrets are equal; run again")
+
+    owner_id = session.accounts["owner"].user_id
+    other_id = session.accounts["other"].user_id
+    if owner_id is not None and owner_id == other_id:
+        # Two tokens of ONE account (e.g. two logins of the same user): "other" would read
+        # "the owner's" object, which is its own, and every such cell would be a false red.
+        raise ProvisionError(
+            f"userA and userB are the same account: the app says both own their objects as "
+            f"user id {owner_id}. Give tokens of two different users"
+        )
 
     return session
 
