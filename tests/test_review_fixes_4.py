@@ -264,7 +264,16 @@ def test_right_admin_password_passes_and_an_admin_token_skips_the_login(fake_app
     assert "/login" not in fake_app
 
 
-def test_copies_of_the_repo_in_hidden_or_nested_folders_are_skipped(tmp_path):
+def _snitch_copy(folder):
+    """The files that make a folder a copy of Snitch (see extractor.parser.SNITCH_SIGNATURE)."""
+    for rel in ("extractor/parser.py", "inference/agent.py", "engine/core.py",
+                "provisioner/core.py", "oracle/verdict.py"):
+        (folder / rel).parent.mkdir(parents=True, exist_ok=True)
+        (folder / rel).write_text("")
+    (folder / "cli.py").write_text('description="Snitch - automatic BOLA/BFLA authorization testing"\n')
+
+
+def test_copies_of_the_repo_in_hidden_or_nested_folders_are_skipped(tmp_path, capsys):
     # Claude Code keeps whole copies of the repo in .claude/worktrees/<name>/, and a copy of
     # Snitch may sit in any folder: their demo apps must never be picked as "the app".
     app = tmp_path / "service"
@@ -274,9 +283,7 @@ def test_copies_of_the_repo_in_hidden_or_nested_folders_are_skipped(tmp_path):
         "def read_item(item_id: int):\n    return {}\n"
     )
     for copy in (tmp_path / ".claude" / "worktrees" / "x", tmp_path / "old-snitch"):
-        (copy / "extractor").mkdir(parents=True)
-        (copy / "extractor" / "parser.py").write_text("")
-        (copy / "cli.py").write_text("")
+        _snitch_copy(copy)
         (copy / "demo_apps" / "b2b").mkdir(parents=True)
         (copy / "demo_apps" / "b2b" / "app.py").write_text(
             "from fastapi import FastAPI\napp = FastAPI()\n\n@app.get('/invoices/{invoice_id}')\n"
@@ -285,3 +292,35 @@ def test_copies_of_the_repo_in_hidden_or_nested_folders_are_skipped(tmp_path):
     facts = extract_from_repo(str(tmp_path), output_file=str(tmp_path / "facts.json"))
     assert facts["app"]["entry"] == "service/main.py"
     assert [r["route"] for r in facts["routes"]] == ["/items/{item_id}"]
+    out = capsys.readouterr().out
+    assert "skipped a copy of Snitch in old-snitch/" in out
+    assert ".claude" not in out  # hidden folders are skipped without a word
+
+
+def test_an_app_with_its_own_cli_and_extractor_is_not_taken_for_snitch(tmp_path):
+    # A data service may well have a cli.py and an extractor/parser.py of its own: the
+    # app must be found, and its routers under extractor/ read.
+    _write(tmp_path, {
+        "backend/__init__.py": "",
+        "backend/main.py": """
+            from fastapi import FastAPI
+            from .extractor.routes import router
+            app = FastAPI()
+            app.include_router(router)
+        """,
+        "backend/cli.py": "import argparse\n",
+        "backend/extractor/__init__.py": "",
+        "backend/extractor/parser.py": "def parse(text): ...\n",
+        "backend/extractor/routes.py": ROUTER,
+    })
+    facts = extract_from_repo(str(tmp_path), output_file=str(tmp_path / "facts.json"))
+    assert facts["app"]["entry"] == "backend/main.py"  # was "no FastAPI app found"
+    assert [(r["method"], r["route"]) for r in facts["routes"]] == [("GET", "/invoices/{invoice_id}")]
+
+
+def test_all_of_snitchs_files_but_a_cli_of_its_own_is_not_a_copy(tmp_path):
+    _snitch_copy(tmp_path / "svc")
+    (tmp_path / "svc" / "cli.py").write_text("import argparse\n")  # same files, not Snitch
+    _write(tmp_path, {"svc/main.py": "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/x')\ndef x(): ...\n"})
+    facts = extract_from_repo(str(tmp_path), output_file=str(tmp_path / "facts.json"))
+    assert facts["app"]["entry"] == "svc/main.py"

@@ -123,6 +123,30 @@ SNITCH_OWN_DIRS = {
 }
 
 
+# Files every copy of Snitch has. An app may well have a cli.py or an extractor/parser.py
+# of its own, so a folder counts as a copy of Snitch only with all of them, and a cli.py
+# that names Snitch.
+SNITCH_SIGNATURE = (
+    "cli.py",
+    os.path.join("extractor", "parser.py"),
+    os.path.join("inference", "agent.py"),
+    os.path.join("engine", "core.py"),
+    os.path.join("provisioner", "core.py"),
+    os.path.join("oracle", "verdict.py"),
+)
+
+
+def _is_snitch_copy(folder: str) -> bool:
+    """True if folder is a copy of Snitch (its demo apps are not the scanned app)."""
+    if not all(os.path.isfile(os.path.join(folder, rel)) for rel in SNITCH_SIGNATURE):
+        return False
+    try:
+        with open(os.path.join(folder, "cli.py"), "r", encoding="utf-8", errors="replace") as f:
+            return "Snitch" in f.read()
+    except OSError:
+        return False
+
+
 def _skip_dir(parent: str, name: str) -> bool:
     """True for a folder that never holds the scanned app's code (see the sets above)."""
     if name in IGNORED_REPO_DIRS:
@@ -131,20 +155,28 @@ def _skip_dir(parent: str, name: str) -> bool:
         # Hidden folders hold tools' files, not the app: .git, .idea, and .claude/worktrees,
         # where Claude Code keeps whole copies of the repo (with their own demo apps).
         return True
-    if os.path.isfile(os.path.join(parent, name, "extractor", "parser.py")) and os.path.isfile(
-        os.path.join(parent, name, "cli.py")
-    ):
-        return True  # another copy of Snitch inside the repo: its demo apps are not this app
     if os.path.isfile(os.path.join(parent, name, "pyvenv.cfg")):
         return True  # a virtualenv, whatever it is called (env/, .env-3.12/, ...)
+    if _is_snitch_copy(os.path.join(parent, name)):
+        return True  # another copy of Snitch inside the repo: its demo apps are not this app
     same_as_snitch = os.path.normcase(os.path.abspath(parent)) == os.path.normcase(SNITCH_ROOT)
     return same_as_snitch and name in SNITCH_OWN_DIRS
 
 
-def _walk_repo(top: str):
-    """os.walk over the folders that may hold the app's code, in a stable order."""
+def _walk_repo(top: str, snitch_copies: list[str] | None = None):
+    """os.walk over the folders that may hold the app's code, in a stable order.
+
+    Copies of Snitch it skips (outside hidden folders) are added to snitch_copies, if given,
+    so the console can say why their apps were not looked at.
+    """
     for root, dirs, files in os.walk(top):
-        dirs[:] = sorted(d for d in dirs if not _skip_dir(root, d))
+        kept = []
+        for name in sorted(dirs):
+            if not _skip_dir(root, name):
+                kept.append(name)
+            elif snitch_copies is not None and _is_snitch_copy(os.path.join(root, name)):
+                snitch_copies.append(os.path.join(root, name))
+        dirs[:] = kept
         yield root, dirs, files
 
 
@@ -1489,9 +1521,10 @@ def extract_from_repo(
     print("Launching the static route extractor")
     repo_abs = os.path.abspath(repo_path)
     candidates: list[str] = []
+    snitch_copies: list[str] = []
 
     if os.path.isdir(repo_abs):
-        for root, _dirs, files in _walk_repo(repo_abs):
+        for root, _dirs, files in _walk_repo(repo_abs, snitch_copies):
             for filename in sorted(files):
                 if not filename.endswith(".py"):
                     continue
@@ -1505,6 +1538,12 @@ def extract_from_repo(
             p,
         )
     )
+    if snitch_copies:
+        print(
+            "Note: skipped a copy of Snitch in "
+            + ", ".join(os.path.relpath(p, repo_abs).replace("\\", "/") + "/" for p in snitch_copies)
+            + " (its demo apps are not the app to scan; to scan one, pass its folder as --repo)"
+        )
 
     # The first app (main.py / app.py first) that has routes; an app with none (a FastAPI()
     # in a settings file, say) is used only when no app has any.
