@@ -867,12 +867,25 @@ def _ast_route_decorator_info(
 # --- is a guard a login check? ------------------------------------------------------------
 # A dependency is not automatically a login check: Depends(get_db) only opens a database
 # session. "requires_auth" is true only when some guard really checks who is calling.
-_AUTH_NAME_PATTERN = re.compile(
-    r"auth|user|token|login|admin|role|perm|scope|secur|verify|require|guard|jwt|oauth|"
-    r"bearer|api_?key|principal|account|staff|owner|current|patient|member|customer|"
-    r"identity|credential|protect|logged",
-    re.IGNORECASE,
-)
+# Names are split into words (get_current_user -> get, current, user; CurrentUser -> current,
+# user) and compared word by word, so "author_stats" is not "auth".
+_AUTH_WORDS = {
+    "auth", "authn", "authz", "authenticate", "authenticated", "authorize", "authorized",
+    "authorization", "login", "logged", "signed", "token", "tokens", "jwt", "oauth", "oauth2",
+    "bearer", "apikey", "principal", "credential", "credentials", "permission", "permissions",
+    "perm", "perms", "scope", "scopes", "security", "secure", "guard", "protect", "protected",
+    "verify", "require", "requires", "admin", "admins", "superuser", "staff", "role", "roles",
+    "user", "current", "me", "whoami", "account", "member", "customer", "patient", "owner",
+    "identity",
+}
+# A word that says the dependency hands out a resource, not the caller:
+# get_user_db, get_account_repo, user_session_factory are not login checks.
+_NON_AUTH_WORDS = {
+    "db", "database", "session", "sessions", "repo", "repository", "dao", "store", "storage",
+    "settings", "config", "configuration", "cache", "engine", "client", "conn", "connection",
+    "pool", "redis", "queue", "logger", "log", "paginate", "pagination", "page", "uow",
+    "transaction", "tx", "factory", "service", "mailer", "s3", "bucket",
+}
 _AUTH_SECURITY_CLASSES = {
     "OAuth2PasswordBearer", "OAuth2AuthorizationCodeBearer", "HTTPBearer", "HTTPBasic",
     "HTTPDigest", "APIKeyHeader", "APIKeyCookie", "APIKeyQuery", "HTTPAuthorizationCredentials",
@@ -881,9 +894,31 @@ _AUTH_SECURITY_CLASSES = {
 _AUTH_STATUS_NAMES = {"HTTP_401_UNAUTHORIZED", "HTTP_403_FORBIDDEN"}
 
 
+def _name_words(name: str) -> list[str]:
+    """get_current_user -> [get, current, user]; CurrentUser -> [current, user]; api_key -> [apikey]."""
+    words = [
+        w.lower()
+        for part in re.split(r"[^A-Za-z0-9]+", name)
+        for w in re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+", part)
+    ]
+    joined: list[str] = []
+    for word in words:  # api + key -> apikey, o + auth -> oauth
+        if joined and (joined[-1], word) in (("api", "key"), ("o", "auth")):
+            joined[-1] += word
+        else:
+            joined.append(word)
+    return joined
+
+
 def is_auth_guard_name(guard_name: str) -> bool:
-    """True if a guard's name says it checks the caller (get_current_user, require_admin, ...)."""
-    return bool(_AUTH_NAME_PATTERN.search(guard_name.split("(", 1)[0]))
+    """True if a guard's name says it checks the caller (get_current_user, require_admin, ...).
+
+    Not when a word says it hands out a resource (get_user_db, get_account_repo).
+    """
+    words = set(_name_words(guard_name.split("(", 1)[0]))
+    if words & _NON_AUTH_WORDS:
+        return False
+    return bool(words & _AUTH_WORDS)
 
 
 def _function_checks_caller(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
@@ -1009,9 +1044,15 @@ class _RouterMap:
 
         # child router -> (parent router or None for the app, include prefix, include deps)
         self.parent: dict[RouterKey, tuple[RouterKey | None, str, list[str]]] = {}
+        # An include_router(...) whose router we cannot name (e.g. `for r in routers:
+        # app.include_router(r)`): then we cannot tell which routers are unused, so all count.
+        self.unresolved_include = False
         for path, parent_expr, child_expr, prefix, deps in includes:
             child = self.resolve(path, child_expr)
-            if child is None or child in self.parent:
+            if child is None:
+                self.unresolved_include = True
+                continue
+            if child in self.parent:
                 continue
             self.parent[child] = (self.resolve(path, parent_expr), prefix, deps)
 
@@ -1052,6 +1093,18 @@ class _RouterMap:
             if src_file is not None and src_name is None and (src_file, expr.attr) in self.own:
                 return (src_file, expr.attr)
         return None
+
+    def is_served(self, key: RouterKey, _seen: frozenset[RouterKey] = frozenset()) -> bool:
+        """True if the router reaches the app: included into it, or into a router that is.
+
+        A router nobody includes is dead code: the app does not answer its routes.
+        """
+        if self.unresolved_include:
+            return True
+        if key in _seen or key not in self.parent:
+            return False
+        parent_key = self.parent[key][0]
+        return parent_key is None or self.is_served(parent_key, _seen | {key})
 
     def full(self, key: RouterKey, _seen: frozenset[RouterKey] = frozenset()) -> tuple[str, list[str]]:
         """(full prefix, dependencies) that the router adds to each of its routes."""
@@ -1109,6 +1162,8 @@ def _ast_extract_from_candidate(
                 router_key, router_prefix, router_deps = routers.for_decorator(file_path, dec_call)
                 if routers_only and router_key is None:
                     continue
+                if router_key is not None and not routers.is_served(router_key):
+                    continue  # a router that is never included: the app has no such route
                 route_path = router_prefix + route_path
                 path_params = PATH_PARAM_PATTERN.findall(route_path)
                 path_param_set = set(path_params)

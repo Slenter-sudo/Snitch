@@ -1397,16 +1397,26 @@ def run_engine(
             if (
                 result["status"] == "SAFE"
                 and result["http_status"] == 404
-                and method == "GET"
                 and cell["role"] != "owner"
                 and "{" in str(cell.get("route", ""))
+                and not _is_role_bfla_cell(cell)
             ):
-                # A 404 is a refusal only if the object is really there. If its owner gets
-                # 404 too, the path is wrong (a missing router prefix, say): nothing proven.
+                # A 404 is a refusal only if the path is right and the object is there. If
+                # its owner gets 404 on the same path too, the path is wrong (a missing router
+                # prefix, say): nothing proven. For a write the owner sends the same method
+                # without a body: on this cell's own fresh copy of the object, so nothing
+                # shared is touched. A real path answers 2xx, 403 or 422 then, never 404.
                 target = cell_session.objects.get(obj_name)
                 owner = session.accounts.get("owner")
                 if target is not None and owner is not None:
-                    check = _read_as(owner, cell["route"], target, normalized_url, active_client)
+                    check = send(
+                        token=owner,
+                        method=method,
+                        path=cell["route"],
+                        object_id=target,
+                        base_url=normalized_url,
+                        client=active_client,
+                    )
                     if check["status"] == 404:
                         result["status"] = "UNKNOWN"
                         result["unknown_reason"] = (

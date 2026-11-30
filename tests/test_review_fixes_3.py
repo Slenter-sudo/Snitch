@@ -547,3 +547,205 @@ def test_results_json_and_live_done_event_name_the_real_output_file(tmp_path) ->
     done = [e for e in events if e["type"] == "done"][0]
     assert done["results_file"] == str(out)
     assert json.loads(out.read_text(encoding="utf-8"))
+
+
+# --- review round 3b: unused routers, 404 on writes, login words -----------------------------
+def test_a_router_nobody_includes_is_not_scanned(tmp_path) -> None:
+    repo = write_repo(tmp_path / "repo", {
+        "main.py": """
+            from fastapi import FastAPI, APIRouter
+            from routers import notes
+
+            app = FastAPI()
+            local_unused = APIRouter(prefix="/legacy")
+            orphan_parent = APIRouter(prefix="/orphan")
+            orphan_child = APIRouter(prefix="/child")
+            orphan_parent.include_router(orphan_child)  # but orphan_parent is never included
+
+            @app.get("/health")
+            def health():
+                return {}
+
+            @local_unused.get("/thing")
+            def thing():
+                return {}
+
+            @orphan_child.get("/x")
+            def x():
+                return {}
+
+            app.include_router(notes.router)
+        """,
+        "routers/__init__.py": "",
+        "routers/notes.py": """
+            from fastapi import APIRouter
+            router = APIRouter(prefix="/notes")
+
+            @router.get("/{note_id}")
+            def read_note(note_id: int):
+                return {}
+        """,
+        "routers/unused.py": """
+            from fastapi import APIRouter
+            router = APIRouter(prefix="/old")
+
+            @router.delete("/everything")
+            def wipe():
+                return {}
+        """,
+    })
+    routes = facts_by_route(extract_from_repo(str(repo), output_file=str(tmp_path / "facts.json")))
+    assert set(routes) == {("GET", "/health"), ("GET", "/notes/{note_id}")}
+
+
+def test_routers_included_in_a_loop_all_count(tmp_path) -> None:
+    """include_router(r) with r from a loop: we cannot tell which are used, so none is dropped."""
+    repo = write_repo(tmp_path / "repo", {
+        "main.py": """
+            from fastapi import FastAPI, APIRouter
+
+            app = FastAPI()
+            a = APIRouter(prefix="/a")
+            b = APIRouter(prefix="/b")
+
+            @a.get("/one")
+            def one():
+                return {}
+
+            @b.get("/two")
+            def two():
+                return {}
+
+            for r in (a, b):
+                app.include_router(r)
+        """,
+    })
+    routes = facts_by_route(extract_from_repo(str(repo), output_file=str(tmp_path / "facts.json")))
+    assert ("GET", "/a/one") in routes and ("GET", "/b/two") in routes
+
+
+def test_404_on_a_wrong_path_for_writes_is_unknown_too(tmp_path) -> None:
+    """facts.json names /notes/{id} for PUT and DELETE; the app serves them under /api."""
+    app, current_user = base_app()
+    notes: dict[int, dict] = {}
+
+    class NoteIn(BaseModel):
+        text: str
+
+    @app.post("/notes")
+    def create(body: NoteIn, uid: int = Depends(current_user)):
+        note = {"id": len(notes) + 1, "owner_id": uid, "text": body.text}
+        notes[note["id"]] = note
+        return note
+
+    @app.get("/api/notes/{note_id}")
+    def read(note_id: int, uid: int = Depends(current_user)):
+        if notes[note_id]["owner_id"] != uid:
+            raise HTTPException(status_code=403)
+        return notes[note_id]
+
+    @app.put("/api/notes/{note_id}")
+    def change(note_id: int, body: NoteIn, uid: int = Depends(current_user)):
+        notes[note_id]["text"] = body.text  # hole, but Snitch calls the wrong path
+        return notes[note_id]
+
+    @app.delete("/api/notes/{note_id}")
+    def remove(note_id: int, uid: int = Depends(current_user)):
+        return notes.pop(note_id)  # hole, but Snitch calls the wrong path
+
+    facts = {
+        "app": {"framework": "fastapi", "entry": "app.py"},
+        "models": [{"name": "Note", "fields": ["id", "owner_id", "text"], "ownership_field": "owner_id"}],
+        "routes": [
+            route("/notes", "POST", "Note", request_model="NoteIn"),
+            route("/notes/{note_id}", "GET", "Note"),
+            route("/notes/{note_id}", "PUT", "Note", request_model="NoteIn"),
+            route("/notes/{note_id}", "DELETE", "Note"),
+        ],
+    }
+    cells = scan(app, facts, tmp_path)
+    for method in ("PUT", "DELETE"):  # (a path that exists for another method gives 405: grey anyway)
+        cell = cells[(method, "/notes/{note_id}", "other")]
+        assert cell["http_status"] == 404 and cell["status"] == "UNKNOWN", method
+        assert "path is probably wrong" in cell["unknown_reason"]
+
+
+def test_404_that_hides_someone_elses_object_on_a_write_stays_safe(tmp_path) -> None:
+    """Right path, the app answers 404 to anyone but the owner: a real refusal."""
+    app, current_user = base_app()
+    notes: dict[int, dict] = {}
+
+    class NoteIn(BaseModel):
+        text: str
+
+    def mine(note_id: int, uid: int) -> dict:
+        note = notes.get(note_id)
+        if note is None or note["owner_id"] != uid:
+            raise HTTPException(status_code=404)
+        return note
+
+    @app.post("/notes")
+    def create(body: NoteIn, uid: int = Depends(current_user)):
+        note = {"id": len(notes) + 1, "owner_id": uid, "text": body.text}
+        notes[note["id"]] = note
+        return note
+
+    @app.get("/notes/{note_id}")
+    def read(note_id: int, uid: int = Depends(current_user)):
+        return mine(note_id, uid)
+
+    @app.put("/notes/{note_id}")
+    def change(note_id: int, body: NoteIn, uid: int = Depends(current_user)):
+        mine(note_id, uid)["text"] = body.text
+        return notes[note_id]
+
+    @app.delete("/notes/{note_id}")
+    def remove(note_id: int, uid: int = Depends(current_user)):
+        mine(note_id, uid)
+        return notes.pop(note_id)
+
+    facts = {
+        "app": {"framework": "fastapi", "entry": "app.py"},
+        "models": [{"name": "Note", "fields": ["id", "owner_id", "text"], "ownership_field": "owner_id"}],
+        "routes": [
+            route("/notes", "POST", "Note", request_model="NoteIn"),
+            route("/notes/{note_id}", "GET", "Note"),
+            route("/notes/{note_id}", "PUT", "Note", request_model="NoteIn"),
+            route("/notes/{note_id}", "DELETE", "Note"),
+        ],
+    }
+    cells = scan(app, facts, tmp_path)
+    for method in ("GET", "PUT", "DELETE"):
+        cell = cells[(method, "/notes/{note_id}", "other")]
+        assert cell["http_status"] == 404 and cell["status"] == "SAFE", method
+
+
+@pytest.mark.parametrize("name,is_login", [
+    ("get_current_user", True), ("require_admin", True), ("require_role('admin')", True),
+    ("CurrentUser", True), ("current_patient", True), ("get_api_key", True), ("verify_jwt", True),
+    ("get_db", False), ("get_user_db", False), ("get_session", False), ("get_account_repo", False),
+    ("author_stats", False), ("get_settings", False),
+])
+def test_login_check_is_recognised_by_whole_words(name, is_login) -> None:
+    from extractor.parser import is_auth_guard_name
+
+    assert is_auth_guard_name(name) is is_login
+
+
+def test_get_user_db_alone_does_not_make_a_route_need_login(tmp_path) -> None:
+    repo = write_repo(tmp_path / "repo", {
+        "main.py": """
+            from fastapi import FastAPI, Depends
+
+            app = FastAPI()
+
+            def get_user_db():
+                return None
+
+            @app.get("/stats")
+            def stats(db=Depends(get_user_db)):
+                return {}
+        """,
+    })
+    routes = facts_by_route(extract_from_repo(str(repo), output_file=str(tmp_path / "facts.json")))
+    assert routes[("GET", "/stats")]["requires_auth"] is False

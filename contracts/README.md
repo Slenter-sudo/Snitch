@@ -88,7 +88,7 @@ Each item has:
 
 The three possible statuses:
 - BREACH: access that should have been blocked really happened. Either the planted secret leaked or an object was proven changed: deleted, a read-back shows the PROBE-xxxx word the write put in, a field differs from the read before the write, or the write's own answer shows a value we sent in a field the read never shows.
-- SAFE: the result matched the intention, and that is proven. Forbidden access was refused with 403, with 401 for someone not logged in, or with 404 on a path that names an object which its owner can still read (no other status counts as refused); or a forbidden DELETE was answered but the object is still there; or allowed access worked.
+- SAFE: the result matched the intention, and that is proven. Forbidden access was refused with 403, with 401 for someone not logged in, or with 404 on a path that names an object, when its owner does not get 404 on the same path (no other status counts as refused); or a forbidden DELETE was answered but the object is still there; or allowed access worked.
 - UNKNOWN: the cell was not tested, or its result proves nothing. For example: no matching object was found; the app answered 400, 422, 429 or 500; a forbidden read was answered 2xx but without the planted secret; a logged-in test user got 401 (its token was not accepted); the path answered 404 although nothing is hidden there (a route without an object id, or one its owner gets 404 on too: probably a wrong path); a write was accepted but no change could be seen. It is shown in grey and never hidden.
 
 Note that status and http_status are two different things. Status is our verdict. http_status is only the raw number from the server.
