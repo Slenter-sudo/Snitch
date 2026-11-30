@@ -65,10 +65,17 @@ def _read_dotenv(env_path: str = _ENV_PATH) -> dict[str, str]:
 
 
 def _lookup_setting(*names: str, dotenv: dict[str, str]) -> str | None:
+    """The first of `names` that is set: in the environment first, then in .env.
+
+    A variable set in the environment to an empty value, "off" or "none"
+    (SNITCH_LLM_API_KEY=off) means "none, on purpose": it is not looked up in .env. That
+    is how a run uses only the built-in rules although .env holds a key. ("off" is for
+    Windows, where PowerShell cannot set a variable to an empty value.)
+    """
     for name in names:
-        env_val = os.environ.get(name)
-        if env_val and env_val.strip():
-            return env_val.strip()
+        if name in os.environ:
+            env_val = os.environ[name].strip()
+            return None if env_val.lower() in ("", "off", "none") else env_val
         file_val = dotenv.get(name)
         if file_val:
             return file_val

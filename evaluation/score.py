@@ -84,6 +84,19 @@ APPS: list[dict[str, Any]] = [
             ("POST", "/employees", "other"),
         },
     },
+    {
+        "name": "b2b (demo_apps/b2b)",
+        "repo": os.path.join(ROOT, "demo_apps", "b2b"),
+        "module": os.path.join(ROOT, "demo_apps", "b2b", "app.py"),
+        "admin": ("SUPPORT_EMAIL", "SUPPORT_PASSWORD"),
+        "holes": {
+            ("GET", "/invoices/{invoice_id}", "other"),  # another company reads your invoice
+            ("DELETE", "/invoices/{invoice_id}", "other"),  # ... or deletes it
+        },
+        # Also scanned with no holes in it: every sign-up joins ONE company, so the two
+        # test users are colleagues, who may use each other's invoices. Any red is false.
+        "clean_variants": {"ONE_COMPANY=1": {"ONE_COMPANY": "1"}},
+    },
 ]
 
 
@@ -135,16 +148,20 @@ def _patched(obj: Any, name: str, value: Any):
 
 
 @contextmanager
-def _fixed(on: bool):
-    old = os.environ.pop("FIXED", None)
+def _fixed(on: bool, extra: dict[str, str] | None = None):
+    """FIXED=1 (or not), plus extra switches like ONE_COMPANY=1, for the app under test."""
+    names = {"FIXED", *(extra or {})}
+    old = {name: os.environ.pop(name, None) for name in names}
     if on:
         os.environ["FIXED"] = "1"
+    os.environ.update(extra or {})
     try:
         yield
     finally:
-        os.environ.pop("FIXED", None)
-        if old is not None:
-            os.environ["FIXED"] = old
+        for name in names:
+            os.environ.pop(name, None)
+            if old[name] is not None:
+                os.environ[name] = old[name]
 
 
 # --- one app ------------------------------------------------------------------------------
@@ -156,9 +173,10 @@ def _load(path: str) -> Any:
 
 
 def _scan(app_info: dict[str, Any], module: Any, facts: dict[str, Any],
-          matrix: list[dict[str, Any]], fixed: bool, workdir: str) -> tuple[set, float]:
+          matrix: list[dict[str, Any]], fixed: bool, workdir: str,
+          extra_env: dict[str, str] | None = None) -> tuple[set, float]:
     email, password = (getattr(module, n) for n in app_info["admin"])
-    with _fixed(fixed):
+    with _fixed(fixed, extra_env):
         module.reset_state()
         start = time.monotonic()
         with TestClient(module.app) as client:
@@ -183,15 +201,22 @@ def score_app(app_info: dict[str, Any], mode: str, workdir: str) -> dict[str, An
             matrix = agent.infer_intended_matrix(facts, output_file=None, require_llm=True)
     infer_seconds = time.monotonic() - start
 
+    def scans() -> tuple[set, float, set, float, list[str]]:
+        found, scan_s = _scan(app_info, module, facts, matrix, False, workdir)
+        false_on_fixed, fixed_s = _scan(app_info, module, facts, matrix, True, workdir)
+        clean_alarms: list[str] = []  # red cells on a variant that has no holes at all
+        for label, env in (app_info.get("clean_variants") or {}).items():
+            red, _seconds = _scan(app_info, module, facts, matrix, False, workdir, env)
+            clean_alarms += sorted(f"{' '.join(c)} ({label})" for c in red)
+        return found, scan_s, false_on_fixed, fixed_s, clean_alarms
+
     if mode == "rules":  # no LLM anywhere: the fix agent uses its built-in hints too
         no_llm = lambda **_kw: (None, fixer.DEFAULT_FIX_MODEL, False)  # noqa: E731
         with _patched(fixer, "_resolve_llm_config", no_llm):
-            found, scan_s = _scan(app_info, module, facts, matrix, False, workdir)
-            false_on_fixed, fixed_s = _scan(app_info, module, facts, matrix, True, workdir)
+            found, scan_s, false_on_fixed, fixed_s, clean_alarms = scans()
     else:
         with _patched(fixer, "OpenAI", _counting_openai(fix_meter, fixer.OpenAI)):
-            found, scan_s = _scan(app_info, module, facts, matrix, False, workdir)
-            false_on_fixed, fixed_s = _scan(app_info, module, facts, matrix, True, workdir)
+            found, scan_s, false_on_fixed, fixed_s, clean_alarms = scans()
 
     holes = app_info["holes"]
     return {
@@ -199,10 +224,10 @@ def score_app(app_info: dict[str, Any], mode: str, workdir: str) -> dict[str, An
         "mode": mode,
         "real_breaches": len(holes),
         "found": len(found & holes),
-        "false_alarms": len(found - holes) + len(false_on_fixed),
+        "false_alarms": len(found - holes) + len(false_on_fixed) + len(clean_alarms),
         "missed": sorted(" ".join(c) for c in holes - found),
         "false_alarm_cells": sorted(" ".join(c) for c in (found - holes)) +
-                             sorted(f"{' '.join(c)} (FIXED=1)" for c in false_on_fixed),
+                             sorted(f"{' '.join(c)} (FIXED=1)" for c in false_on_fixed) + clean_alarms,
         "seconds": {"inference": round(infer_seconds, 1), "scan": round(scan_s, 1),
                     "scan_fixed": round(fixed_s, 1)},
         "llm_inference": infer_meter.as_dict(),
@@ -244,7 +269,8 @@ def write_report(report: dict[str, Any], path: str) -> None:
         "# Snitch: precision, recall, cost",
         "",
         f"Generated by `evaluation/score.py` on {report['date']}, LLM `{report['model']}`.",
-        "Each app is scanned as written and again with FIXED=1 (any red cell there is a false alarm).",
+        "Each app is scanned as written and again with FIXED=1 (any red cell there is a false alarm); "
+        "the B2B app also with ONE_COMPANY=1 (all users colleagues: any red cell is a false alarm too).",
         "",
         "| Mode | Real breaches found (recall) | False alarms | Precision | LLM tokens | Cost |",
         "|---|---|---|---|---|---|",

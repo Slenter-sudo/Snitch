@@ -23,6 +23,7 @@ def test_rules_mode_scores_every_app_and_never_calls_the_llm(tmp_path, monkeypat
     # (also none on the FIXED=1 versions).
     assert rows["main demo"]["found"] == 3 and rows["clinic"]["found"] == 2
     assert rows["shop"]["found"] == 3  # orders + both receipt holes; the staff-only ones need the LLM
+    assert rows["b2b"]["found"] == 2  # both company holes; and no red with ONE_COMPANY=1 (false_alarms 0)
     assert report["totals"]["rules"]["false_alarms"] == 0
     assert report["totals"]["rules"]["tokens"] == 0
     assert (tmp_path / "results.md").read_text(encoding="utf-8").startswith("# Snitch: precision")
