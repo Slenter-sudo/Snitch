@@ -9,7 +9,7 @@ from pydantic import BaseModel
 
 from engine.core import run_engine
 from extractor.parser import ExtractionError, extract_from_repo
-from inference.agent import InferenceError, infer_intended_matrix_heuristic, validate_intended_matrix
+from inference.agent import infer_intended_matrix_heuristic, validate_intended_matrix
 
 
 class Creds(BaseModel):
@@ -133,7 +133,7 @@ def test_user_leak_with_tokens_is_unknown_not_safe(tmp_path):
     assert r["status"] == "UNKNOWN"
 
 
-def test_matrix_with_a_route_not_in_the_code_is_rejected():
+def test_matrix_route_is_taken_from_the_code_and_the_decision_kept():
     facts = {
         "models": [{"name": "Invoice", "fields": ["id", "owner_id", "note"], "ownership_field": "owner_id"}],
         "routes": [{"route": "/invoices/{id}", "method": "GET", "object": "Invoice", "path_params": ["id"],
@@ -141,9 +141,10 @@ def test_matrix_with_a_route_not_in_the_code_is_rejected():
                     "ownership_field": "owner_id"}],
     }
     cells = infer_intended_matrix_heuristic(facts)
-    cells[1] = {**cells[1], "route": "/totally/wrong", "method": "DELETE"}
-    with pytest.raises(InferenceError, match="the code has GET /invoices/{id}"):
-        validate_intended_matrix(cells, facts=facts)
+    cells[1] = {**cells[1], "route": "/totally/wrong", "method": "DELETE", "intended": "ALLOW"}
+    fixed = validate_intended_matrix(cells, facts=facts)[1]
+    assert (fixed["method"], fixed["route"]) == ("GET", "/invoices/{id}")
+    assert fixed["intended"] == "ALLOW"  # the LLM's decision is kept
 
 
 def test_repo_without_fastapi_app_is_an_error(tmp_path):

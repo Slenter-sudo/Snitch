@@ -131,7 +131,7 @@ python -m pytest
 - Routes with more than one id in the path (like `/projects/{project_id}/notes/{id}`) stay grey.
 - Only FastAPI apps are supported, and only routes added directly to `app`. Routes added through `APIRouter` with a prefix get the wrong path.
 - Role changes (BFLA) are found for routes that end in `/role`. Other kinds of admin-only actions are only checked by reading them, not by trying them.
-- For changes like PUT, Snitch cannot yet check what changed, so those squares stay grey.
+- For changes like PUT, Snitch cannot yet check what changed, so those squares stay grey unless the answer shows the planted secret.
 
 ## Safety
 
