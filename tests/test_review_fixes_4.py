@@ -262,3 +262,26 @@ def test_right_admin_password_passes_and_an_admin_token_skips_the_login(fake_app
     fake_app.clear()
     preflight(":8000", tokens="userA=a userB=b admin=c", admin_email="admin@x.test", admin_password="wrong")
     assert "/login" not in fake_app
+
+
+def test_copies_of_the_repo_in_hidden_or_nested_folders_are_skipped(tmp_path):
+    # Claude Code keeps whole copies of the repo in .claude/worktrees/<name>/, and a copy of
+    # Snitch may sit in any folder: their demo apps must never be picked as "the app".
+    app = tmp_path / "service"
+    app.mkdir()
+    (app / "main.py").write_text(
+        "from fastapi import FastAPI\napp = FastAPI()\n\n@app.get('/items/{item_id}')\n"
+        "def read_item(item_id: int):\n    return {}\n"
+    )
+    for copy in (tmp_path / ".claude" / "worktrees" / "x", tmp_path / "old-snitch"):
+        (copy / "extractor").mkdir(parents=True)
+        (copy / "extractor" / "parser.py").write_text("")
+        (copy / "cli.py").write_text("")
+        (copy / "demo_apps" / "b2b").mkdir(parents=True)
+        (copy / "demo_apps" / "b2b" / "app.py").write_text(
+            "from fastapi import FastAPI\napp = FastAPI()\n\n@app.get('/invoices/{invoice_id}')\n"
+            "def read_invoice(invoice_id: int):\n    return {}\n"
+        )
+    facts = extract_from_repo(str(tmp_path), output_file=str(tmp_path / "facts.json"))
+    assert facts["app"]["entry"] == "service/main.py"
+    assert [r["route"] for r in facts["routes"]] == ["/items/{item_id}"]

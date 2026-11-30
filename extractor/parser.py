@@ -127,6 +127,14 @@ def _skip_dir(parent: str, name: str) -> bool:
     """True for a folder that never holds the scanned app's code (see the sets above)."""
     if name in IGNORED_REPO_DIRS:
         return True
+    if name.startswith("."):
+        # Hidden folders hold tools' files, not the app: .git, .idea, and .claude/worktrees,
+        # where Claude Code keeps whole copies of the repo (with their own demo apps).
+        return True
+    if os.path.isfile(os.path.join(parent, name, "extractor", "parser.py")) and os.path.isfile(
+        os.path.join(parent, name, "cli.py")
+    ):
+        return True  # another copy of Snitch inside the repo: its demo apps are not this app
     if os.path.isfile(os.path.join(parent, name, "pyvenv.cfg")):
         return True  # a virtualenv, whatever it is called (env/, .env-3.12/, ...)
     same_as_snitch = os.path.normcase(os.path.abspath(parent)) == os.path.normcase(SNITCH_ROOT)
