@@ -25,7 +25,8 @@ def get_verdict(
     leak_secret: for ALLOW cells, a MARKER of another user's object that must never show
         up in the answer (for example in a list), even though the request itself is allowed.
     object_changed: for writes, True = the change was proven, None = it could not be
-        checked, False = proven unchanged (for example the deleted object is still there).
+        checked, False = proven unchanged (only role changes can prove that: a fresh login
+        of the user is still refused on an admin-only route).
     authenticated: the request carried a user's token. A 401 then means "your token was
         not accepted" (wrong or expired), not "this user may not do it", so it is UNKNOWN.
     not_found_is_refusal: False when a 404 cannot mean "you may not see this object",

@@ -33,10 +33,11 @@ def _scan(shop, tmp_path, matrix_from=infer_intended_matrix_heuristic):
 
 
 def _llm_like_matrix(facts):
-    """What the LLM decided on the shop: the rules, plus the four things only it understood."""
+    """What the LLM decided on the shop: the rules, plus the things only it understood."""
     cells = infer_intended_matrix_heuristic(facts)
     deny = {("GET", "/orders/{order_id}", "other"), ("PUT", "/employees/{employee_id}/salary", "other"),
             ("PUT", "/employees/{employee_id}/salary", "owner"),  # neither user is a manager
+            ("POST", "/employees", "owner"), ("POST", "/employees", "other"),  # hiring too
             ("GET", "/receipts/{receipt_id}", "anon"), ("POST", "/refunds/{refund_id}/approve", "owner")}
     for cell in cells:
         if (cell["method"], cell["route"], cell["role"]) in deny:
@@ -49,7 +50,7 @@ def test_main_demo_scan_does_not_see_the_shop(tmp_path):
     assert not any("/orders" in r["route"] or "/refunds" in r["route"] for r in facts["routes"])
 
 
-def test_with_the_llm_decisions_all_four_holes_are_found(shop, tmp_path, monkeypatch):
+def test_with_the_llm_decisions_all_holes_are_found(shop, tmp_path, monkeypatch):
     monkeypatch.delenv("FIXED", raising=False)
     breaches = {(r["method"], r["route"], r["role"]) for r in _scan(shop, tmp_path, _llm_like_matrix)
                 if r["breach"]}
@@ -63,15 +64,18 @@ def test_with_the_llm_decisions_all_four_holes_are_found(shop, tmp_path, monkeyp
         ("GET", "/receipts/{receipt_id}", "other"),
         ("GET", "/receipts/{receipt_id}", "anon"),
         ("POST", "/refunds/{refund_id}/approve", "owner"),
+        ("POST", "/employees", "owner"),  # proven by the new employee the answer shows
+        ("POST", "/employees", "other"),
     }
 
 
 def test_the_rules_alone_miss_them(shop, tmp_path, monkeypatch):
     monkeypatch.delenv("FIXED", raising=False)
     breaches = {(r["method"], r["route"], r["role"]) for r in _scan(shop, tmp_path) if r["breach"]}
-    # The only hole they see: a receipt has user_id, so it is private even though the
-    # route asks for no login (both the other user and someone not logged in read it).
+    # What they see: an order has customer_id (the person it belongs to), and a receipt has
+    # user_id, so it is private even though the route asks for no login.
     assert breaches == {
+        ("GET", "/orders/{order_id}", "other"),
         ("GET", "/receipts/{receipt_id}", "other"),
         ("GET", "/receipts/{receipt_id}", "anon"),
     }
@@ -89,3 +93,21 @@ def test_approving_your_own_refund_gets_a_run_it_yourself_script(shop, tmp_path,
     bash = approve["poc"]["repro"]["bash"]
     assert '-X POST "$BASE/refunds"' in bash and '"$BASE/refunds/$ID/approve"' in bash
     assert "MARKER-" not in bash
+
+
+def test_fixed_shop_salary_row_is_green_not_grey(shop, tmp_path, monkeypatch):
+    """FIXED=1: a customer may not hire, so the manager makes the employee the salary test needs."""
+    monkeypatch.setenv("FIXED", "1")
+    cells = {(r["method"], r["route"], r["role"]): r for r in _scan(shop, tmp_path, _llm_like_matrix)}
+    for role in ("owner", "other"):
+        salary = cells[("PUT", "/employees/{employee_id}/salary", role)]
+        assert salary["status"] == "SAFE" and salary["http_status"] == 403, (role, salary)
+    assert cells[("PUT", "/employees/{employee_id}/salary", "admin")]["status"] == "SAFE"
+
+
+def test_owner_hiring_gets_a_run_it_yourself_script(shop, tmp_path, monkeypatch):
+    monkeypatch.delenv("FIXED", raising=False)
+    hire = next(r for r in _scan(shop, tmp_path, _llm_like_matrix)
+                if (r["method"], r["route"], r["role"]) == ("POST", "/employees", "owner"))
+    assert hire["breach"] and "repro" in hire["poc"]
+    assert '-X POST "$BASE/employees"' in hire["poc"]["repro"]["bash"]

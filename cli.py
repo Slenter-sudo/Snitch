@@ -20,7 +20,7 @@ ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from engine.core import load_intended_matrix, run_engine
+from engine.core import load_intended_matrix, preflight, run_engine
 from engine.live import DEFAULT_LIVE_PORT, DEFAULT_PACE, LiveFeed, LiveServer
 from extractor.parser import extract_from_repo
 from inference.agent import InferenceError, infer_intended_matrix
@@ -148,6 +148,12 @@ def run_scan(args: argparse.Namespace, feed: LiveFeed | None = None) -> bool:
     results_path = os.path.join(args.output, "results.json")
 
     try:
+        # Before the LLM (slow, and it costs tokens): can the saved matrix be read, is the
+        # app there, are the tokens sane?
+        status("Checking the app and the tokens")
+        if args.matrix:
+            load_intended_matrix(args.matrix)  # readable and well formed (checked against the code later)
+        preflight(args.url, tokens=args.tokens, tokens_file=args.tokens_file, repo_path=args.repo)
         status("Reading the code")
         extract_from_repo(args.repo, output_file=facts_path)
         if args.matrix:

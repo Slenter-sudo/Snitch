@@ -1,16 +1,17 @@
 # Shop: the second demo
 
-A small shop API with four holes. Snitch's built-in rules see only one of them; Snitch
-finds all four when the LLM decides who should be allowed to do what.
+A small shop API with five holes. Snitch's built-in rules see two of them; Snitch finds
+all five when the LLM decides who should be allowed to do what.
 
 | Hole | Built-in rules |
 |---|---|
-| `GET /orders/{order_id}`: any customer reads anyone's order | miss it: the owner field is `customer_id`, not a name the rules know |
+| `GET /orders/{order_id}`: any customer reads anyone's order | find it: `customer_id` names the person the order belongs to |
 | `PUT /employees/{employee_id}/salary`: anyone changes a salary | miss it: a manager-only action with no "admin" in its name |
 | `GET /receipts/{receipt_id}`: no login needed | find it: a receipt has `user_id`, so it stays private even though the route asks for no login |
 | `POST /refunds/{refund_id}/approve`: customers approve their own refund | miss it: the rules let the owner do anything with their own object |
+| `POST /employees`: anyone hires an employee | miss it: a manager-only action with no "admin" in its name |
 
-`FIXED=1` closes all four, so Snitch should find 0 breaches.
+`FIXED=1` closes all five, so Snitch should find 0 breaches.
 
 ## Run it
 

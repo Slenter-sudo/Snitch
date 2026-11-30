@@ -113,12 +113,14 @@ def test_judge_runs_the_commands_and_sees_the_leak(demo_app, tmp_path):
     reds = [r for r in saved if r["breach"]]
     assert reds and all("repro" in r["poc"] for r in reds) and saved == results
 
+    reset_state()  # like restarting the app: nothing the scan made is left
     for r in reds:
         out = subprocess.run(["bash", "-c", r["poc"]["repro"]["bash"]],
                              capture_output=True, text=True, timeout=30).stdout
         if r["secret_found"]:
-            marker = next(w for w in r["poc"]["response"].replace('"', " ").split() if w.startswith("MARKER-"))
-            assert marker in out, out  # the judge sees the same planted secret
+            # The script made its own victim with its own secret, so it needs no scan data.
+            secret = next(w.strip(",.") for w in out.split() if w.startswith("JUDGE-SECRET-"))
+            assert out.count(secret) >= 2, out  # in the leaked answer and in "Expected: ..."
         else:
             assert '"role":"admin"' in out, out  # the judge made themselves admin
 
@@ -224,3 +226,31 @@ def test_owner_cell_gets_no_script_without_setup_or_with_own_tokens():
     two_ids = red("POST", "/shops/{shop_id}/refunds/{refund_id}/approve", "owner",
                   curl=_build_curl_cmd(BASE, "/shops/1/refunds/4/approve", "POST", "owner", has_auth=True))
     assert build_repro(two_ids, BASE, setup=setup) is None
+
+
+def _shell_for_this_os() -> tuple[str, list[str]] | None:
+    """("bash" | "powershell", command prefix) that can run a repro script here, or None."""
+    if os.name == "nt" and shutil.which("powershell"):
+        return "powershell", ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"]
+    if os.name != "nt" and shutil.which("bash") and shutil.which("curl") and shutil.which("python3"):
+        return "bash", ["bash", "-c"]
+    return None
+
+
+@pytest.mark.skipif(_shell_for_this_os() is None, reason="needs PowerShell (Windows) or bash, curl and python3")
+def test_run_it_yourself_still_works_after_the_app_restarts(demo_app, tmp_path):
+    """The judge runs the commands after the app was restarted: no scan data is left."""
+    facts = extract_from_repo(ROOT, output_file=str(tmp_path / "facts.json"))
+    results = run_engine(
+        output_file=str(tmp_path / "results.json"),
+        base_url=f"http://127.0.0.1:{demo_app}",
+        facts=facts,
+        intended_matrix=infer_intended_matrix_heuristic(facts),
+    )
+    leak = next(r for r in results if r["breach"] and r["method"] == "GET" and r["role"] == "other")
+    reset_state()  # like a restart: the invoice the scan made is gone
+    kind, prefix = _shell_for_this_os()
+    out = subprocess.run([*prefix, leak["poc"]["repro"][kind]], capture_output=True, text=True, timeout=60).stdout
+    secret = next(w.strip(",.\"") for w in out.split() if w.startswith("JUDGE-SECRET-"))
+    assert out.count(secret) >= 2, out  # the leaked answer shows the victim's secret
+    assert "not found" not in out.lower(), out

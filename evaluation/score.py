@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import re
 import os
 import sys
 import tempfile
@@ -79,6 +80,8 @@ APPS: list[dict[str, Any]] = [
             ("GET", "/receipts/{receipt_id}", "other"),
             ("GET", "/receipts/{receipt_id}", "anon"),
             ("POST", "/refunds/{refund_id}/approve", "owner"),
+            ("POST", "/employees", "owner"),  # hiring is for managers only
+            ("POST", "/employees", "other"),
         },
     },
 ]
@@ -222,6 +225,16 @@ def totals(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _short_reason(text: str) -> str:
+    """The provider's error, short and without account details (this text goes into a
+    committed file): no organization id, no service tier, no upgrade advert."""
+    text = text.split("Need more tokens?")[0]
+    text = re.sub(r"\s*in organization `[^`]*`", "", text)
+    text = re.sub(r"\s*service tier `[^`]*`", "", text)
+    text = re.sub(r"\borg_[A-Za-z0-9]+", "<org>", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def _pct(value: float | None) -> str:
     return "n/a" if value is None else f"{value * 100:.0f}%"
 
@@ -252,6 +265,9 @@ def write_report(report: dict[str, Any], path: str) -> None:
               "These are apps we wrote ourselves, so we know every hole; they are not a third-party benchmark.",
               "The LLM's answers vary between runs, so each llm run is listed on its own row; "
               "quote the worst run, not the best one.", ""]
+    for mode, reason in (report.get("not_run") or {}).items():
+        lines += [f"**{mode} was not measured**: the LLM could not be reached ({reason[:300]}). "
+                  "Run `python evaluation/score.py` again later for its numbers.", ""]
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
 
@@ -271,17 +287,30 @@ def main() -> int:
     llm_modes = ["llm"] if args.runs == 1 else [f"llm run {i}" for i in range(1, args.runs + 1)]
     modes = ["rules"] if args.rules_only else ["rules", *llm_modes]
     rows: list[dict[str, Any]] = []
+    failed: dict[str, str] = {}  # llm mode -> why it could not run (e.g. the daily limit)
     with tempfile.TemporaryDirectory() as workdir:
         for mode in modes:
             for app_info in APPS:
+                if mode in failed:
+                    break
                 print(f"== {app_info['name']} [{mode}]", flush=True)
-                rows.append(score_app(app_info, mode, workdir))
+                try:
+                    rows.append(score_app(app_info, mode, workdir))
+                except agent.InferenceError as exc:
+                    # Most often the provider's limit ("tokens per day"). Keep what was
+                    # measured, say why the rest is missing, and do not crash.
+                    reason = _short_reason(str(exc))
+                    failed[mode] = reason
+                    rows[:] = [r for r in rows if r["mode"] != mode]  # no half-measured mode
+                    print(f"LLM mode '{mode}' stopped: {reason[:300]}", file=sys.stderr)
+        modes = [m for m in modes if m not in failed]
     dotenv = agent._read_dotenv()
     report = {
         "date": time.strftime("%Y-%m-%d"),
         "model": agent._lookup_setting("SNITCH_LLM_MODEL", "OPENAI_MODEL", dotenv=dotenv) or agent.DEFAULT_MODEL,
         "totals": {mode: totals([r for r in rows if r["mode"] == mode]) for mode in modes},
         "apps": rows,
+        "not_run": failed,  # llm modes that could not run, and why
     }
     os.makedirs(args.out, exist_ok=True)
     with open(os.path.join(args.out, "results.json"), "w", encoding="utf-8") as f:

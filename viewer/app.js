@@ -419,9 +419,25 @@ async function fetchCoverage(url) {
   }
 }
 
+/** ?src= may only name a file on this same server (like ../demo/results.frozen.json).
+ *  A link to another site could carry someone else's "Run it yourself" commands. */
+function sameOriginSrc(src) {
+  try {
+    const url = new URL(src, location.href);
+    return (url.protocol === "http:" || url.protocol === "https:") && url.origin === location.origin;
+  } catch {
+    return false;
+  }
+}
+
 async function loadInitial() {
   const src = new URLSearchParams(location.search).get("src");
   if (src) {
+    if (!sameOriginSrc(src)) {
+      document.getElementById("source").textContent = "No data loaded";
+      showBanner(`Not loading ${src}: ?src= may only point to a file on this server. To look at a file from elsewhere, download it and open it with "Open results.json…".`, true);
+      return;
+    }
     try {
       const results = await fetchJson(src);
       render(results, src, await fetchCoverage(coverageUrlFor(src)));

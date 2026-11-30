@@ -490,7 +490,7 @@ def test_404_on_a_wrong_path_is_unknown_not_safe(tmp_path) -> None:
 # --- 7. wrong --tokens ------------------------------------------------------------------------------
 def test_wrong_tokens_stop_the_scan_with_a_clear_message(tmp_path) -> None:
     with pytest.raises(ProvisionError, match="userA token was not accepted"):
-        scan(refunds_app(True), REFUND_FACTS, tmp_path, tokens=["userA=wrong", "userB=wrong"])
+        scan(refunds_app(True), REFUND_FACTS, tmp_path, tokens=["userA=wrong-a", "userB=wrong-b"])
 
 
 def test_expired_token_gives_grey_cells_not_green(tmp_path) -> None:
@@ -749,3 +749,579 @@ def test_get_user_db_alone_does_not_make_a_route_need_login(tmp_path) -> None:
     })
     routes = facts_by_route(extract_from_repo(str(repo), output_file=str(tmp_path / "facts.json")))
     assert routes[("GET", "/stats")]["requires_auth"] is False
+
+
+# --- review round 4: soft delete, role in the token, owner 404, one account twice ------------
+class ItemIn(BaseModel):
+    text: str
+
+
+def items_app(delete_shows_flag: bool) -> FastAPI:
+    """DELETE /items/{id} has no owner check and only marks the item as deleted (soft delete)."""
+    app, current_user = base_app()
+    items: dict[int, dict] = {}
+
+    def shown(item: dict) -> dict:
+        return {k: v for k, v in item.items() if delete_shows_flag or k != "deleted"}
+
+    @app.post("/items")
+    def create(body: ItemIn, uid: int = Depends(current_user)):
+        item = {"id": len(items) + 1, "owner_id": uid, "text": body.text, "deleted": False}
+        items[item["id"]] = item
+        return shown(item)
+
+    @app.get("/items/{item_id}")
+    def read(item_id: int, uid: int = Depends(current_user)):
+        item = items[item_id]
+        if item["owner_id"] != uid:
+            raise HTTPException(status_code=403)
+        return shown(item)
+
+    @app.delete("/items/{item_id}")
+    def remove(item_id: int, uid: int = Depends(current_user)):
+        items[item_id]["deleted"] = True  # hole: anyone may soft-delete any item
+        return {"ok": True}
+
+    return app
+
+
+ITEM_FACTS = {
+    "app": {"framework": "fastapi", "entry": "app.py"},
+    "models": [{"name": "Item", "fields": ["id", "owner_id", "text"], "ownership_field": "owner_id"}],
+    "routes": [
+        route("/items", "POST", "Item", request_model="ItemIn"),
+        route("/items/{item_id}", "GET", "Item"),
+        route("/items/{item_id}", "DELETE", "Item"),
+    ],
+}
+
+
+def test_soft_delete_by_another_user_is_red_when_the_flag_shows(tmp_path) -> None:
+    cell = scan(items_app(delete_shows_flag=True), ITEM_FACTS, tmp_path)[
+        ("DELETE", "/items/{item_id}", "other")
+    ]
+    assert cell["status"] == "BREACH"  # was SAFE: "the owner can still read it"
+
+
+def test_soft_delete_whose_flag_is_hidden_is_grey_not_green(tmp_path) -> None:
+    cell = scan(items_app(delete_shows_flag=False), ITEM_FACTS, tmp_path)[
+        ("DELETE", "/items/{item_id}", "other")
+    ]
+    assert cell["http_status"] == 200 and cell["status"] == "UNKNOWN"
+
+
+class RoleIn(BaseModel):
+    role: str
+
+
+def jwt_role_app(put_changes_role: bool = True, put_checks_admin: bool = False) -> FastAPI:
+    """Like a JWT: the role is copied into the token at login and never looked up again."""
+    app = FastAPI()
+    users: dict[int, dict] = {}
+    tokens: dict[str, tuple[int, str]] = {}  # token -> (user id, role AT LOGIN TIME)
+
+    def caller(authorization: str | None = Header(default=None)) -> tuple[int, str]:
+        claims = tokens.get((authorization or "").removeprefix("Bearer ").strip())
+        if claims is None:
+            raise HTTPException(status_code=401)
+        return claims
+
+    @app.post("/signup")
+    def signup(body: Creds):
+        uid = len(users) + 1
+        users[uid] = {"id": uid, "email": body.email, "password": body.password, "role": "user"}
+        return {"id": uid, "email": body.email}
+
+    @app.post("/login")
+    def login(body: Creds):
+        for user in users.values():
+            if user["email"] == body.email and user["password"] == body.password:
+                token = secrets.token_hex(8)
+                tokens[token] = (user["id"], user["role"])
+                return {"access_token": token}
+        raise HTTPException(status_code=401)
+
+    @app.put("/users/{user_id}/role")
+    def set_role(user_id: int, body: RoleIn, me: tuple[int, str] = Depends(caller)):
+        if put_checks_admin and me[1] != "admin":
+            raise HTTPException(status_code=403)
+        if put_changes_role:
+            users[user_id]["role"] = body.role  # BFLA: no admin check
+        return {"ok": True}  # the answer does not show the role
+
+    @app.get("/admin/users")
+    def all_users(me: tuple[int, str] = Depends(caller)):
+        if me[1] != "admin":  # the role comes from the token
+            raise HTTPException(status_code=403)
+        return [{"id": u["id"], "email": u["email"]} for u in users.values()]
+
+    return app
+
+
+USER_FACTS = {
+    "app": {"framework": "fastapi", "entry": "app.py"},
+    "models": [{"name": "User", "fields": ["id", "email", "role"], "ownership_field": None}],
+    "routes": [
+        route("/users/{user_id}/role", "PUT", "User", owner_field=None, request_model="RoleIn",
+              guards=("caller",)),
+        route("/admin/users", "GET", "User", owner_field=None, guards=("caller",)),
+    ],
+}
+
+
+def test_user_making_itself_admin_is_red_when_the_role_lives_in_the_token(tmp_path) -> None:
+    cells = scan(jwt_role_app(), USER_FACTS, tmp_path)
+    for role in ("owner", "other"):
+        assert cells[("PUT", "/users/{user_id}/role", role)]["status"] == "BREACH", role  # was SAFE
+
+
+def test_role_request_that_changes_nothing_is_green_with_a_fresh_token(tmp_path) -> None:
+    cells = scan(jwt_role_app(put_changes_role=False), USER_FACTS, tmp_path)
+    assert cells[("PUT", "/users/{user_id}/role", "other")]["status"] == "SAFE"
+    cells = scan(jwt_role_app(put_checks_admin=True), USER_FACTS, tmp_path)
+    assert cells[("PUT", "/users/{user_id}/role", "other")]["status"] == "SAFE"
+
+
+def test_owner_404_on_a_wrong_path_is_grey(tmp_path) -> None:
+    """facts.json names POST /refunds/{id}/close, which the app does not have."""
+    facts = {**REFUND_FACTS, "routes": [
+        *REFUND_FACTS["routes"],
+        route("/refunds/{refund_id}/close", "POST", "Refund", owner_field="user_id"),
+    ]}
+    cells = infer_intended_matrix_heuristic(facts)
+    for cell in cells:
+        if cell["action"] == "close":
+            cell["intended"] = "ALLOW" if cell["role"] == "admin" else "DENY"
+    results = scan(refunds_app(True), facts, tmp_path, matrix=validate_intended_matrix(cells, facts=facts))
+    for role in ("owner", "other"):
+        cell = results[("POST", "/refunds/{refund_id}/close", role)]
+        assert cell["http_status"] == 404 and cell["status"] == "UNKNOWN", role  # owner was SAFE
+
+
+def _tokens_for(client: TestClient, email: str, logins: int) -> list[str]:
+    client.post("/signup", json={"email": email, "password": "pw"})
+    return [
+        client.post("/login", json={"email": email, "password": "pw"}).json()["token"]
+        for _ in range(logins)
+    ]
+
+
+def _scan_with_tokens(client: TestClient, tmp_path: Path, owner_token: str, other_token: str) -> list[dict]:
+    return run_engine(
+        output_file=str(tmp_path / "results.json"),
+        client=client,
+        facts=REFUND_FACTS,
+        intended_matrix=infer_intended_matrix_heuristic(REFUND_FACTS),
+        tokens=[f"userA={owner_token}", f"userB={other_token}"],
+    )
+
+
+def test_the_same_token_twice_is_refused(tmp_path) -> None:
+    with TestClient(refunds_app(True)) as client:
+        (token,) = _tokens_for(client, "a@x.test", 1)
+        with pytest.raises(ProvisionError, match="same token"):
+            _scan_with_tokens(client, tmp_path, token, token)
+
+
+def test_two_tokens_of_one_account_are_refused(tmp_path) -> None:
+    with TestClient(refunds_app(True)) as client:
+        first, second = _tokens_for(client, "a@x.test", 2)
+        with pytest.raises(ProvisionError, match="same account"):
+            _scan_with_tokens(client, tmp_path, first, second)
+        (third,) = _tokens_for(client, "b@x.test", 1)
+        results = _scan_with_tokens(client, tmp_path, first, third)
+        assert not any(r["breach"] for r in results)  # two real users: no false red
+
+
+# --- review round 5: UUIDs, routers outside the app folder, app-wide deps, pre-checks ------------
+def uuid_notes_app() -> FastAPI:
+    """Notes with UUID ids; GET /notes/{id} has no owner check."""
+    import uuid
+
+    app, current_user = base_app()
+    notes: dict[str, dict] = {}
+
+    class NoteIn(BaseModel):
+        text: str
+
+    @app.post("/notes")
+    def create(body: NoteIn, uid: int = Depends(current_user)):
+        note = {"id": str(uuid.uuid4()), "owner_id": uid, "text": body.text}
+        notes[note["id"]] = note
+        return note
+
+    @app.get("/notes/{note_id}")
+    def read(note_id: str, uid: int = Depends(current_user)):
+        if note_id not in notes:
+            raise HTTPException(status_code=404)
+        return notes[note_id]  # hole
+
+    return app
+
+
+def test_uuid_ids_are_tested_not_grey(tmp_path) -> None:
+    facts = {
+        "app": {"framework": "fastapi", "entry": "app.py"},
+        "models": [{"name": "Note", "fields": ["id", "owner_id", "text"], "ownership_field": "owner_id"}],
+        "routes": [route("/notes", "POST", "Note", request_model="NoteIn"), route("/notes/{note_id}", "GET", "Note")],
+    }
+    cells = scan(uuid_notes_app(), facts, tmp_path)
+    assert cells[("GET", "/notes/{note_id}", "other")]["status"] == "BREACH"  # was grey
+    assert cells[("GET", "/notes/{note_id}", "owner")]["status"] == "SAFE"
+    seed = json.loads((tmp_path / "seed.json").read_text(encoding="utf-8"))
+    assert all(isinstance(s["id"], str) and len(s["id"]) == 36 for s in seed)
+
+
+def test_routers_next_to_the_app_folder_and_app_wide_deps(tmp_path, capsys) -> None:
+    repo = write_repo(tmp_path / "repo", {
+        "app/main.py": """
+            from fastapi import FastAPI, Depends, Header, HTTPException
+            from routers import orders
+
+            def get_current_user(authorization: str = Header(None)):
+                if not authorization:
+                    raise HTTPException(401)
+                return 1
+
+            app = FastAPI(dependencies=[Depends(get_current_user)])
+
+            @app.get("/health")
+            def health():
+                return {}
+
+            app.include_router(orders.router)
+        """,
+        "routers/__init__.py": "",
+        "routers/orders.py": """
+            from fastapi import APIRouter
+            router = APIRouter(prefix="/orders")
+
+            @router.get("/{order_id}")
+            def read_order(order_id: int):
+                return {}
+        """,
+        "routers/old.py": """
+            from fastapi import APIRouter
+            router = APIRouter(prefix="/old")
+
+            @router.delete("/everything")
+            def wipe():
+                return {}
+        """,
+    })
+    facts = extract_from_repo(str(repo), output_file=str(tmp_path / "facts.json"))
+    routes = facts_by_route(facts)
+    assert ("GET", "/orders/{order_id}") in routes  # routers/ sits next to app/, not inside it
+    for key in (("GET", "/orders/{order_id}"), ("GET", "/health")):
+        assert routes[key]["requires_auth"] is True and "get_current_user" in routes[key]["guards"]
+    assert ("DELETE", "/old/everything") not in routes
+    out = capsys.readouterr().out
+    assert "routers/old.py" in out and "never included" in out and "DELETE /old/everything" in out
+
+
+def test_unknown_include_is_reported(tmp_path, capsys) -> None:
+    repo = write_repo(tmp_path / "repo", {
+        "main.py": """
+            from fastapi import FastAPI, APIRouter
+            app = FastAPI()
+            a = APIRouter(prefix="/a")
+
+            @a.get("/one")
+            def one():
+                return {}
+
+            for r in [a]:
+                app.include_router(r)
+        """,
+    })
+    extract_from_repo(str(repo), output_file=str(tmp_path / "facts.json"))
+    out = capsys.readouterr().out
+    assert "Warning: main.py:" in out and "include_router(r)" in out
+
+
+def test_customer_id_is_an_owner_field() -> None:
+    from extractor.parser import extract_models
+
+    class Order(BaseModel):
+        id: int
+        customer_id: int
+
+    assert extract_models([Order])[0]["ownership_field"] == "customer_id"
+
+
+def test_green_allow_cell_never_says_secret_found(tmp_path) -> None:
+    cells = scan(refunds_app(True), REFUND_FACTS, tmp_path)
+    owner_read = cells[("GET", "/refunds/{refund_id}", "owner")]
+    assert owner_read["status"] == "SAFE" and owner_read["secret_found"] is False
+
+
+def staff_create_app(fixed: bool) -> FastAPI:
+    """POST /employees: only managers should hire (no id in the path)."""
+    app, current_user = base_app()
+    staff: dict[int, dict] = {}
+
+    class EmployeeIn(BaseModel):
+        name: str
+
+    @app.post("/employees")
+    def hire(body: EmployeeIn, uid: int = Depends(current_user)):
+        if fixed:
+            raise HTTPException(status_code=403)
+        employee = {"id": len(staff) + 1, "name": body.name}
+        staff[employee["id"]] = employee
+        return employee
+
+    return app
+
+
+def test_staff_only_create_is_red_when_a_new_object_comes_back(tmp_path) -> None:
+    facts = {
+        "app": {"framework": "fastapi", "entry": "app.py"},
+        "models": [{"name": "Employee", "fields": ["id", "name"], "ownership_field": None}],
+        "routes": [route("/employees", "POST", "Employee", owner_field=None, request_model="EmployeeIn")],
+    }
+    matrix = infer_intended_matrix_heuristic(facts)
+    for cell in matrix:
+        cell["intended"] = "ALLOW" if cell["role"] == "admin" else "DENY"
+    matrix = validate_intended_matrix(matrix, facts=facts)
+    cells = scan(staff_create_app(fixed=False), facts, tmp_path, matrix=matrix)
+    assert cells[("POST", "/employees", "other")]["status"] == "BREACH"  # was always grey
+    cells = scan(staff_create_app(fixed=True), facts, tmp_path, matrix=matrix)
+    assert cells[("POST", "/employees", "other")]["status"] == "SAFE"
+
+
+def test_cli_checks_the_app_before_asking_the_llm(tmp_path, monkeypatch) -> None:
+    """A wrong --url fails before inference, so it costs no LLM tokens."""
+    import subprocess
+    import sys
+
+    root = Path(__file__).resolve().parent.parent
+    proc = subprocess.run(
+        [sys.executable, "cli.py", "run", "--repo", ".", "--url", "http://127.0.0.1:59995",
+         "--no-live", "--output", str(tmp_path / "out")],
+        cwd=root, capture_output=True, text=True, timeout=60,
+        env={**__import__("os").environ, "SNITCH_LLM_API_KEY": "would-be-used", "SNITCH_IGNORE_DOTENV": "1"},
+    )
+    assert proc.returncode == 1 and "Target not reachable" in proc.stderr
+    assert "Inference" not in proc.stdout  # never reached the LLM step
+    assert not (tmp_path / "out" / "intended_matrix.json").exists()
+
+
+# --- review round 6: client_id of a company, sign-up without an id, monorepo -----------------
+def test_client_id_of_a_company_is_not_an_owner_but_of_a_person_it_is() -> None:
+    from extractor.parser import extract_models
+
+    class Client(BaseModel):  # a company
+        id: int
+        name: str
+        vat: str
+
+    class Invoice(BaseModel):
+        id: int
+        client_id: int
+        amount: float
+
+    assert {m["name"]: m["ownership_field"] for m in extract_models([Client, Invoice])}["Invoice"] is None
+
+    class Member(BaseModel):  # looks like a user: has an email
+        id: int
+        email: str
+
+    class Booking(BaseModel):
+        id: int
+        member_id: int
+
+    assert {m["name"]: m["ownership_field"] for m in extract_models([Member, Booking])}["Booking"] == "member_id"
+
+
+def test_static_extractor_and_rules_treat_company_client_id_as_shared(tmp_path) -> None:
+    repo = write_repo(tmp_path / "repo", {
+        "main.py": """
+            from fastapi import FastAPI, Depends, Header
+            from pydantic import BaseModel
+
+            app = FastAPI()
+
+            class Client(BaseModel):
+                id: int
+                name: str
+                vat: str
+
+            class Invoice(BaseModel):
+                id: int
+                client_id: int
+                amount: float
+
+            class Order(BaseModel):
+                id: int
+                customer_id: int
+                items: str
+
+            def get_current_user(authorization: str = Header(None)):
+                return 1
+
+            @app.get("/invoices/{invoice_id}")
+            def read_invoice(invoice_id: int, user=Depends(get_current_user)):
+                return {}
+
+            @app.get("/orders/{order_id}")
+            def read_order(order_id: int, user=Depends(get_current_user)):
+                return {}
+        """,
+    })
+    facts = extract_from_repo(str(repo), output_file=str(tmp_path / "facts.json"))
+    owners = {m["name"]: m["ownership_field"] for m in facts["models"]}
+    assert owners["Invoice"] is None  # client_id names a company (Client has no email)
+    assert owners["Order"] == "customer_id"  # no Customer model: the user under another name
+    cells = {(c["object"], c["role"]): c["intended"] for c in infer_intended_matrix_heuristic(facts)}
+    assert cells[("Invoice", "other")] == "ALLOW"  # no false red for a colleague
+    assert cells[("Order", "other")] == "DENY"
+
+
+class B2BCreds(BaseModel):
+    email: str
+    password: str
+
+
+class InvoiceIn(BaseModel):
+    amount: float
+    note: str = ""
+
+
+def b2b_app() -> FastAPI:
+    """Everyone who signs up joins company 1. Colleagues share the company's invoices.
+    Sign-up answers without an id, like many real apps."""
+    app = FastAPI()
+    users: dict[str, int] = {}
+    tokens: dict[str, str] = {}
+    invoices: dict[int, dict] = {}
+
+    def me(authorization: str | None = Header(default=None)) -> str:
+        email = tokens.get((authorization or "").removeprefix("Bearer ").strip())
+        if email is None:
+            raise HTTPException(status_code=401)
+        return email
+
+    @app.post("/signup")
+    def signup(body: B2BCreds):
+        users[body.email + ":" + body.password] = 1  # company 1
+        return {"ok": True}  # no id
+
+    @app.post("/login")
+    def login(body: B2BCreds):
+        if body.email + ":" + body.password not in users:
+            raise HTTPException(status_code=401)
+        token = secrets.token_hex(8)
+        tokens[token] = body.email
+        return {"token": token}
+
+    @app.post("/invoices")
+    def create(body: InvoiceIn, email: str = Depends(me)):
+        invoice = {"id": len(invoices) + 1, "client_id": 1, "amount": body.amount, "note": body.note}
+        invoices[invoice["id"]] = invoice
+        return invoice
+
+    @app.get("/invoices/{invoice_id}")
+    def read(invoice_id: int, email: str = Depends(me)):
+        return invoices[invoice_id]  # same company: allowed on purpose
+
+    @app.delete("/invoices/{invoice_id}")
+    def remove(invoice_id: int, email: str = Depends(me)):
+        raise HTTPException(status_code=403)  # only the finance team may delete
+
+    return app
+
+
+B2B_FACTS = {
+    "app": {"framework": "fastapi", "entry": "app.py"},
+    "models": [
+        {"name": "Client", "fields": ["id", "name", "vat"], "ownership_field": None},
+        {"name": "Invoice", "fields": ["id", "client_id", "amount", "note"], "ownership_field": None},
+    ],
+    "routes": [
+        route("/invoices", "POST", "Invoice", owner_field=None, request_model="InvoiceIn"),
+        route("/invoices/{invoice_id}", "GET", "Invoice", owner_field=None),
+        route("/invoices/{invoice_id}", "DELETE", "Invoice", owner_field=None),
+    ],
+}
+
+
+def test_colleagues_of_one_company_are_not_the_same_account_and_not_red(tmp_path) -> None:
+    cells = scan(b2b_app(), B2B_FACTS, tmp_path)  # was: "userA and userB are the same account"
+    assert not any(c["breach"] for c in cells.values())
+    assert cells[("GET", "/invoices/{invoice_id}", "other")]["status"] == "SAFE"
+
+
+def test_write_cells_work_when_sign_up_gives_no_id(tmp_path) -> None:
+    matrix = infer_intended_matrix_heuristic(B2B_FACTS)
+    for cell in matrix:
+        if cell["method"] == "DELETE":
+            cell["intended"] = "ALLOW" if cell["role"] == "admin" else "DENY"  # finance team only
+    cells = scan(b2b_app(), B2B_FACTS, tmp_path, matrix=validate_intended_matrix(matrix, facts=B2B_FACTS))
+    delete_other = cells[("DELETE", "/invoices/{invoice_id}", "other")]
+    # Was grey: "could not create a throw-away user" (the sign-up answer had no id).
+    assert delete_other["status"] == "SAFE" and delete_other["http_status"] == 403
+
+
+def test_another_service_in_a_monorepo_is_not_scanned(tmp_path, capsys) -> None:
+    repo = write_repo(tmp_path / "repo", {
+        "app/main.py": """
+            from fastapi import FastAPI
+            from routers import orders
+
+            app = FastAPI()
+
+            @app.get("/health")
+            def health():
+                return {}
+
+            app.include_router(orders.router)
+        """,
+        "routers/__init__.py": "",
+        "routers/orders.py": """
+            from fastapi import APIRouter
+            router = APIRouter(prefix="/orders")
+
+            @router.get("/{order_id}")
+            def read_order(order_id: int):
+                return {}
+        """,
+        "billing_service/__init__.py": "",
+        "billing_service/main.py": """
+            from fastapi import FastAPI
+            from billing_service.routers import invoices
+
+            billing = FastAPI()
+            billing.include_router(invoices.router)
+            for extra in []:
+                billing.include_router(extra)  # an include we cannot follow: still not ours
+        """,
+        "billing_service/routers/__init__.py": "",
+        "billing_service/routers/invoices.py": """
+            from fastapi import APIRouter
+            router = APIRouter(prefix="/invoices")
+
+            @router.get("/{invoice_id}")
+            def read_invoice(invoice_id: int):
+                return {}
+        """,
+    })
+    facts = extract_from_repo(str(repo), output_file=str(tmp_path / "facts.json"))
+    assert set(facts_by_route(facts)) == {("GET", "/health"), ("GET", "/orders/{order_id}")}
+    out = capsys.readouterr().out
+    assert "belongs to another app (billing_service/main.py)" in out
+    assert "include_router(extra)" not in out  # the other app's include is not our warning
+
+
+@pytest.mark.parametrize("fields,models,owner", [
+    (["id", "client_id"], {}, None),  # no Client model: maybe a company, so not an owner
+    (["id", "account_id"], {}, None),
+    (["id", "client_id"], {"Client": ["id", "email"]}, "client_id"),  # a user-like Client
+    (["id", "customer_id"], {}, "customer_id"),  # a shop's customer: the user
+    (["id", "patient_id"], {}, "patient_id"),
+    (["id", "customer_id"], {"Customer": ["id", "company_name"]}, None),  # a B2B customer company
+])
+def test_ambiguous_person_fields_without_a_model(fields, models, owner) -> None:
+    from extractor.parser import pick_ownership_field
+
+    assert pick_ownership_field(fields, {"Thing": fields, **models}) == owner

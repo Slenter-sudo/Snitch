@@ -736,6 +736,9 @@ def test_build_cells_from_facts_builds_routes_from_facts_json() -> None:
         ("Invoice", "DELETE", "admin", "ALLOW"),
         ("User", "PUT", "other", "DENY"),
         ("User", "PUT", "admin", "ALLOW"),
+        ("User", "GET", "other", "DENY"),  # GET /admin/users
+        ("User", "GET", "admin", "ALLOW"),
+        ("User", "GET", "anon", "DENY"),
     ]
 
     custom_facts = {
@@ -1027,7 +1030,10 @@ def test_role_bfla_echo_without_state_change_is_not_breach() -> None:
     put_other = next(
         r for r in results if r["route"] == "/users/{user_id}/role" and r["role"] == "other"
     )
-    assert put_other["status"] == "SAFE"
+    # The echo alone is no breach. Nor is it proven safe: facts.json names no admin-only
+    # route, and a 403 from a guessed /admin/users proves nothing (with a JWT the old token
+    # keeps the old role). So: grey. The proven case is in test_review_fixes_3.
+    assert put_other["status"] == "UNKNOWN"
     assert put_other["breach"] is False
 
 
