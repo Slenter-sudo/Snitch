@@ -6,22 +6,31 @@ Each app is scanned as written and again with FIXED=1 (any red cell there is a f
 | Mode | Real breaches found (recall) | False alarms | Precision | LLM tokens | Cost |
 |---|---|---|---|---|---|
 | rules | 10 / 15 (67%) | 0 | 100% | 0 | $0.0000 |
+| llm run 1 | 15 / 15 (100%) | 0 | 100% | 30,261 | $0.0113 |
+| llm run 2 | 15 / 15 (100%) | 0 | 100% | 29,249 | $0.0107 |
+| llm run 3 | 15 / 15 (100%) | 0 | 100% | 28,864 | $0.0105 |
 
 ## Per app
 
 | App | Mode | Found | False alarms | Missed | Inference s | Scan s | Tokens |
 |---|---|---|---|---|---|---|---|
-| main demo (target_app) | rules | 3 / 3 | 0 | - | 0.0 | 0.2 | 0 |
-| clinic (demo_apps/clinic) | rules | 2 / 2 | 0 | - | 0.0 | 0.2 | 0 |
-| shop (demo_apps/shop) | rules | 3 / 8 | 0 | POST /employees other, POST /employees owner, POST /refunds/{refund_id}/approve owner, PUT /employees/{employee_id}/salary other, PUT /employees/{employee_id}/salary owner | 0.0 | 0.2 | 0 |
+| main demo (target_app) | rules | 3 / 3 | 0 | - | 0.0 | 0.3 | 0 |
+| clinic (demo_apps/clinic) | rules | 2 / 2 | 0 | - | 0.0 | 0.3 | 0 |
+| shop (demo_apps/shop) | rules | 3 / 8 | 0 | POST /employees other, POST /employees owner, POST /refunds/{refund_id}/approve owner, PUT /employees/{employee_id}/salary other, PUT /employees/{employee_id}/salary owner | 0.0 | 0.3 | 0 |
 | b2b (demo_apps/b2b) | rules | 2 / 2 | 0 | - | 0.0 | 0.2 | 0 |
+| main demo (target_app) | llm run 1 | 3 / 3 | 0 | - | 6.0 | 2.4 | 6,277 |
+| clinic (demo_apps/clinic) | llm run 1 | 2 / 2 | 0 | - | 21.6 | 3.3 | 6,514 |
+| shop (demo_apps/shop) | llm run 1 | 8 / 8 | 0 | - | 63.9 | 42.2 | 13,140 |
+| b2b (demo_apps/b2b) | llm run 1 | 2 / 2 | 0 | - | 13.7 | 18.7 | 4,330 |
+| main demo (target_app) | llm run 2 | 3 / 3 | 0 | - | 23.5 | 28.4 | 6,351 |
+| clinic (demo_apps/clinic) | llm run 2 | 2 / 2 | 0 | - | 37.8 | 6.7 | 6,399 |
+| shop (demo_apps/shop) | llm run 2 | 8 / 8 | 0 | - | 45.1 | 38.0 | 12,199 |
+| b2b (demo_apps/b2b) | llm run 2 | 2 / 2 | 0 | - | 15.0 | 7.5 | 4,300 |
+| main demo (target_app) | llm run 3 | 3 / 3 | 0 | - | 28.8 | 18.5 | 5,750 |
+| clinic (demo_apps/clinic) | llm run 3 | 2 / 2 | 0 | - | 25.6 | 10.5 | 6,593 |
+| shop (demo_apps/shop) | llm run 3 | 8 / 8 | 0 | - | 48.0 | 30.3 | 12,451 |
+| b2b (demo_apps/b2b) | llm run 3 | 2 / 2 | 0 | - | 17.3 | 14.4 | 4,070 |
 
 Cost uses US$0.15 / US$0.6 per 1M input / output tokens (Groq price, checked 2026-11-29); the token counts are exact.
 These are apps we wrote ourselves, so we know every hole; they are not a third-party benchmark.
 The LLM's answers vary between runs, so each llm run is listed on its own row; quote the worst run, not the best one.
-
-**llm run 1 was not measured**: the LLM could not be reached (Prescription: LLM request failed: Error code: 429 - Rate limit reached for model `openai/gpt-oss-120b` on tokens per day (TPD): Limit 200000, Used 198821, Requested 2028. Please try again in 6m6.768s.). Run `python evaluation/score.py` again later for its numbers.
-
-**llm run 2 was not measured**: the LLM could not be reached (Invoice: LLM request failed: Error code: 429 - Rate limit reached for model `openai/gpt-oss-120b` on tokens per day (TPD): Limit 200000, Used 198820, Requested 1847. Please try again in 4m48.144s.). Run `python evaluation/score.py` again later for its numbers.
-
-**llm run 3 was not measured**: the LLM could not be reached (Invoice: LLM request failed: Error code: 429 - Rate limit reached for model `openai/gpt-oss-120b` on tokens per day (TPD): Limit 200000, Used 198819, Requested 1742. Please try again in 4m2.352s.). Run `python evaluation/score.py` again later for its numbers.

@@ -47,22 +47,43 @@ OWNER_TEXT = "judge-demo"
 OWN_TOKEN_HINT = "<your userB token>"
 
 _MARKER = re.compile(r"MARKER-[A-Za-z0-9]+")
-_CURL = re.compile(
-    r"^curl -X (?P<method>[A-Z]+) (?P<url>\S+)"
-    r"(?: -H 'Authorization: Bearer <[^>]*>')?"
-    r"(?: -H 'Content-Type: application/json')?"
-    r"(?: -d '(?P<body>.*)')?$"
-)
 _PARAM = re.compile(r"\{[^{}]+\}")
 
 
 def parse_curl(curl: str, base_url: str) -> tuple[str, str, dict[str, Any] | None] | None:
-    """Read back (method, path, json body) from a curl line that the engine wrote."""
-    match = _CURL.match(curl.strip())
-    if not match or not match["url"].startswith(base_url):
+    """Read back (method, path, json body) from a curl line that the engine wrote.
+
+    The line is split the way a shell would (the engine quotes the URL and the body), so a
+    quoted URL or a body with a ' in it reads back exactly.
+    """
+    try:
+        words = shlex.split(curl.strip())
+    except ValueError:
         return None
-    body = json.loads(match["body"]) if match["body"] else None
-    return match["method"], match["url"][len(base_url):] or "/", body
+    if len(words) < 4 or words[:2] != ["curl", "-X"] or not words[2].isalpha() or not words[2].isupper():
+        return None
+    method, url, rest = words[2], words[3], words[4:]
+    body_text = None
+    i = 0
+    while i < len(rest):
+        flag = rest[i]
+        if flag not in ("-H", "-d") or i + 1 >= len(rest):
+            return None
+        value = rest[i + 1]
+        if flag == "-H" and not (
+            re.fullmatch(r"Authorization: Bearer <[^>]*>", value) or value == "Content-Type: application/json"
+        ):
+            return None
+        if flag == "-d":
+            body_text = value
+        i += 2
+    if not url.startswith(base_url):
+        return None
+    try:
+        body = json.loads(body_text) if body_text else None
+    except ValueError:
+        return None
+    return method, url[len(base_url):] or "/", body
 
 
 def _object_path(route_template: str, placeholder: str) -> str | None:
@@ -188,6 +209,26 @@ def _victim_parts(victim: tuple[str, Any]) -> tuple[str, str | None, bool]:
 
 
 # --- bash (macOS / Linux) ----------------------------------------------------------------
+# Text from the scanned code (a route, an object name) goes into double-quoted strings next
+# to variables ($BASE, $VICTIM_ID) that must expand. Escape it so that nothing in it runs:
+# a route like /files/$(rm -rf ~)/{id} in someone else's repo must stay plain text.
+def _bash_dq(text: str) -> str:
+    """text, safe inside "..." in bash: backslash, ", $ and ` lose their meaning; one line."""
+    text = " ".join(str(text).splitlines())
+    return "".join("\\" + ch if ch in '\\"$`' else ch for ch in text)
+
+
+def _ps_dq(text: str) -> str:
+    """text, safe inside "..." in PowerShell: ` $ and every kind of double quote are escaped."""
+    text = " ".join(str(text).splitlines())
+    return "".join("`" + ch if ch in '`$"“”„' else ch for ch in text)
+
+
+def _one_line(text: str) -> str:
+    """A comment stays one line, whatever the code's names hold."""
+    return " ".join(str(text).splitlines())
+
+
 def _bash(
     base, method, path, body, needs_user, role_change, result, expect, own_tokens=False, make=None,
     victim=None,
@@ -200,7 +241,7 @@ def _bash(
 
     def add_step(text: str) -> None:
         nonlocal step
-        lines.append(f"# {step}. {text}")
+        lines.append(f"# {step}. {_one_line(text)}")
         step += 1
 
     secret_in_body = False
@@ -218,7 +259,7 @@ def _bash(
             "",
         ]
         add_step(f"As the victim, make {_a(result.get('object') or 'object')}" + (" with the secret in it" if secret_in_body else ""))
-        make_parts = [f'curl -s -X POST "$BASE{v_route}" -H "Authorization: Bearer $VICTIM_TOKEN"']
+        make_parts = [f'curl -s -X POST "$BASE{_bash_dq(v_route)}" -H "Authorization: Bearer $VICTIM_TOKEN"']
         if v_body is not None:
             lines.append(f"BODY={shlex.quote(v_body)}")
             if secret_in_body:
@@ -248,7 +289,7 @@ def _bash(
         lines += [f'TOKEN=$(curl -s -X POST "$BASE{LOGIN_ROUTE}" -H \'Content-Type: application/json\' -d "$LOGIN" | {read_token})', ""]
         if make:
             route, make_body = make
-            make_parts = [f'curl -s -X POST "$BASE{route}" -H "Authorization: Bearer $TOKEN"']
+            make_parts = [f'curl -s -X POST "$BASE{_bash_dq(route)}" -H "Authorization: Bearer $TOKEN"']
             if make_body is not None:
                 make_parts.append("-H 'Content-Type: application/json'")
                 make_parts.append(f"-d {shlex.quote(json.dumps(make_body, separators=(',', ':')))}")
@@ -262,14 +303,15 @@ def _bash(
     else:
         lines += ["", "# Send the request Snitch flagged, without logging in"]
 
+    route_text = _bash_dq(result["route"])  # escaped first, then the id variable goes in
     if role_change:
-        url_path = _self_path(result["route"], "$USER_ID")
+        url_path = _self_path(route_text, "$USER_ID")
     elif make:
-        url_path = _object_path(result["route"], "$ID")
+        url_path = _object_path(route_text, "$ID")
     elif victim:
-        url_path = _object_path(result["route"], "$VICTIM_ID") or result["route"]
+        url_path = _object_path(route_text, "$VICTIM_ID") or route_text
     else:
-        url_path = path
+        url_path = _bash_dq(path)
     parts = [f'curl -s -X {method} "$BASE{url_path}"']
     if needs_user:
         parts.append('-H "Authorization: Bearer $TOKEN"')
@@ -286,10 +328,10 @@ def _bash(
                 f'curl -s -X GET "$BASE{url_path}" -H "Authorization: Bearer $VICTIM_TOKEN"',
                 "echo",
             ]
-        said = _victim_expectation(result, secret_in_body).replace("SECRET", "$SECRET")
+        said = _bash_dq(_victim_expectation(result, secret_in_body)).replace("SECRET", "$SECRET")
         lines += ["", f'echo "Expected: {said}."']
     else:
-        lines += ["", f"# Expected: {expect}."]
+        lines += ["", f"# Expected: {_one_line(expect)}."]
     return "\n".join(lines) + "\n"
 
 
@@ -309,7 +351,7 @@ def _powershell(
 
     def add_step(text: str) -> None:
         nonlocal step
-        lines.append(f"# {step}. {text}")
+        lines.append(f"# {step}. {_one_line(text)}")
         step += 1
 
     secret_in_body = False
@@ -329,7 +371,7 @@ def _powershell(
         ]
         add_step(f"As the victim, make {_a(result.get('object') or 'object')}" + (" with the secret in it" if secret_in_body else ""))
         make_cmd = (
-            f'$Victim = Invoke-RestMethod -Method Post -Uri "$Base{v_route}" '
+            f'$Victim = Invoke-RestMethod -Method Post -Uri "$Base{_ps_dq(v_route)}" '
             '-Headers @{ Authorization = "Bearer $VictimToken" }'
         )
         if v_body is not None:
@@ -364,7 +406,7 @@ def _powershell(
         if make:
             route, make_body = make
             make_cmd = (
-                f'$Obj = Invoke-RestMethod -Method Post -Uri "$Base{route}" '
+                f'$Obj = Invoke-RestMethod -Method Post -Uri "$Base{_ps_dq(route)}" '
                 '-Headers @{ Authorization = "Bearer $Token" }'
             )
             if make_body is not None:
@@ -379,14 +421,15 @@ def _powershell(
     else:
         lines += ["", "# Send the request Snitch flagged, without logging in"]
 
+    route_text = _ps_dq(result["route"])  # escaped first, then the id variable goes in
     if role_change:
-        url_path = _self_path(result["route"], "$($User.id)")
+        url_path = _self_path(route_text, "$($User.id)")
     elif make:
-        url_path = _object_path(result["route"], "$($Obj.id)")
+        url_path = _object_path(route_text, "$($Obj.id)")
     elif victim:
-        url_path = _object_path(result["route"], "$($Victim.id)") or result["route"]
+        url_path = _object_path(route_text, "$($Victim.id)") or route_text
     else:
-        url_path = path
+        url_path = _ps_dq(path)
     parts = [f'Invoke-RestMethod -Method {verb} -Uri "$Base{url_path}"']
     if needs_user:
         parts.append('-Headers @{ Authorization = "Bearer $Token" }')
@@ -403,8 +446,8 @@ def _powershell(
                 '-Headers @{ Authorization = "Bearer $VictimToken" } | ConvertTo-Json -Depth 5 } '
                 "catch { Write-Output $_.Exception.Message }",
             ]
-        said = _victim_expectation(result, secret_in_body).replace("SECRET", "$Secret")
+        said = _ps_dq(_victim_expectation(result, secret_in_body)).replace("SECRET", "$Secret")
         lines += ["", f'Write-Output "Expected: {said}."']
     else:
-        lines += ["", f"# Expected: {expect}."]
+        lines += ["", f"# Expected: {_one_line(expect)}."]
     return "\n".join(lines) + "\n"

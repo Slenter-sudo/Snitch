@@ -31,10 +31,10 @@ AUTHOR_OWNERSHIP_FIELDS = ("author_id", "creator_id", "created_by")
 DIRECT_OWNERSHIP_CANDIDATES = (
     "owner_id",
     "user_id",
-    "tenant_id",
     *AUTHOR_OWNERSHIP_FIELDS,
 )
-# customer_id, client_id, ...: an owner only when it names a person (extractor.parser).
+# customer_id, client_id, tenant_id, ...: an owner only when it names a person
+# (extractor.parser).
 
 _ENV_PATH = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -580,7 +580,7 @@ def _decide_cell_policy(row: dict[str, Any], role: str) -> tuple[str, str, float
         or "role" in request_model
     )
 
-    # Owned by a person (owner_id / user_id / tenant_id), named by its id: private data,
+    # Owned by a person (owner_id / user_id / customer_id ...), named by its id: private data,
     # even when the code forgot to ask for a login. Authored content (author_id) is not.
     privately_owned = bool(
         ownership_field

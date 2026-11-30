@@ -15,7 +15,6 @@ from pydantic import BaseModel
 OWNERSHIP_FIELD_CANDIDATES = (
     "owner_id",
     "user_id",
-    "tenant_id",
     "author_id",
     "creator_id",
     "created_by",
@@ -32,12 +31,15 @@ PERSON_FIELD_CANDIDATES = (
     "buyer_id",
     "person_id",
     "profile_id",
+    "tenant_id",  # a tenant is usually a company (colleagues share it): see below
 )
 _USER_LIKE_FIELDS = {"email", "password", "password_hash", "hashed_password", "username", "login"}
-# Words that name a company as often as a person (a B2B app's client, a bank account).
-# Without a model in the code to tell, they are NOT taken as a person: a missed hole is
-# better than a red cell for colleagues who share their company's data on purpose.
-_COMPANY_OR_PERSON_WORDS = {"client", "account"}
+# Words that name a company as often as a person (a B2B app's client, a bank account, a
+# SaaS app's tenant). Without a model in the code to tell, they are NOT taken as a person:
+# a missed hole is better than a red cell for colleagues who share their company's data on
+# purpose. The engine's company check still turns such an object red when the app itself
+# shows it keeps the companies apart.
+_COMPANY_OR_PERSON_WORDS = {"client", "account", "tenant"}
 # Fields that may name the COMPANY an object belongs to (B2B apps). The code alone cannot
 # tell "each user has their own company" from "colleagues share one", so the engine decides
 # at scan time: it compares the field on the two test users' objects (engine/core.py
@@ -53,6 +55,7 @@ COMPANY_FIELD_CANDIDATES = (
     "team_id",
     "business_id",
     "firm_id",
+    "tenant_id",
 )
 
 
