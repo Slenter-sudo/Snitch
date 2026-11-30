@@ -34,19 +34,27 @@ PERSON_FIELD_CANDIDATES = (
     "profile_id",
 )
 _USER_LIKE_FIELDS = {"email", "password", "password_hash", "hashed_password", "username", "login"}
+# Words that name a company as often as a person (a B2B app's client, a bank account).
+# Without a model in the code to tell, they are NOT taken as a person: a missed hole is
+# better than a red cell for colleagues who share their company's data on purpose.
+_COMPANY_OR_PERSON_WORDS = {"client", "account"}
 
 
 def names_a_person(field_name: str, models_fields: dict[str, list[str]]) -> bool:
-    """True if `<x>_id` points to a person: the app has no model called x (so it is the
-    user under another name, like customer_id in a shop), or model x looks like a user
-    (it has an email / password / username field). False for client_id -> Client(name, vat)."""
+    """True if `<x>_id` points to a person.
+
+    - The app has a model called x: a person only if it looks like a user (an email /
+      password / username field). client_id -> Client(name, vat) is a company: False.
+    - No such model: the user under another name (customer_id in a shop): True, except
+      for words that name a company as often as a person (client, account): False.
+    """
     ref = field_name[:-3].replace("_", "").lower() if field_name.endswith("_id") else ""
     if not ref:
         return False
     for model_name, fields in models_fields.items():
         if model_name.replace("_", "").lower() == ref:
             return bool({str(f).lower() for f in fields} & _USER_LIKE_FIELDS)
-    return True
+    return ref not in _COMPANY_OR_PERSON_WORDS
 
 
 def pick_ownership_field(fields: list[str], models_fields: dict[str, list[str]]) -> str | None:

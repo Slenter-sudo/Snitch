@@ -1311,3 +1311,17 @@ def test_another_service_in_a_monorepo_is_not_scanned(tmp_path, capsys) -> None:
     out = capsys.readouterr().out
     assert "belongs to another app (billing_service/main.py)" in out
     assert "include_router(extra)" not in out  # the other app's include is not our warning
+
+
+@pytest.mark.parametrize("fields,models,owner", [
+    (["id", "client_id"], {}, None),  # no Client model: maybe a company, so not an owner
+    (["id", "account_id"], {}, None),
+    (["id", "client_id"], {"Client": ["id", "email"]}, "client_id"),  # a user-like Client
+    (["id", "customer_id"], {}, "customer_id"),  # a shop's customer: the user
+    (["id", "patient_id"], {}, "patient_id"),
+    (["id", "customer_id"], {"Customer": ["id", "company_name"]}, None),  # a B2B customer company
+])
+def test_ambiguous_person_fields_without_a_model(fields, models, owner) -> None:
+    from extractor.parser import pick_ownership_field
+
+    assert pick_ownership_field(fields, {"Thing": fields, **models}) == owner
