@@ -4,7 +4,8 @@ Invoices belong to a company (client_id), not to one person. The code cannot tel
 user has their own company" from "colleagues share one", so the engine looks at the two
 test users' invoices while it scans. These tests pin down when that may change a cell:
   - tighten "any logged-in user may" to DENY only when the app itself keeps companies
-    apart (its list shows each company only its own objects), never for public objects;
+    apart (its list shows each company only its own objects, both ways round), never for
+    public objects, one page of a longer list, or a list of only the viewer's own objects;
   - for colleagues of one company, a read becomes ALLOW, and a write the app lets through
     is grey (maybe meant, maybe a hole), never red;
   - never for objects with a person owner, even one through a parent (Note via Project).
@@ -223,6 +224,92 @@ def test_public_objects_of_different_companies_are_not_red(tmp_path, capsys):
     assert _red(cells) == set()  # was red: different companies alone proved nothing
     assert cells[("GET", "/jobs/{job_id}", "other")]["status"] == "SAFE"
     assert "nothing shows the app keeps them apart" in capsys.readouterr().out
+
+
+def _job_board(list_routes):
+    """A job board: every user's company posts jobs, and any logged-in user may read any job
+    by id. `list_routes` adds the app's lists: {path: function(jobs, uid) -> reply}, where
+    each job carries "by" (who posted it; the app never shows it)."""
+    app, me, company_of = _base_app()
+    jobs = {}
+
+    @app.post("/jobs")
+    def post_job(body: JobIn, uid: int = Depends(me)):
+        jobs[len(jobs) + 1] = {"id": len(jobs) + 1, "company_id": company_of[uid], "title": body.title, "by": uid}
+        return _shown(jobs[len(jobs)])
+
+    for path, make_reply in list_routes.items():
+        def handler(uid: int = Depends(me), make_reply=make_reply):
+            return make_reply(list(jobs.values()), uid)
+        app.add_api_route(path, handler, methods=["GET"])
+
+    @app.get("/jobs/{job_id}")
+    def read_job(job_id: int, uid: int = Depends(me)):
+        return _shown(jobs[job_id])
+
+    routes = [_route("/jobs", "POST", "Job", "JobIn"), _route("/jobs/{job_id}", "GET", "Job")]
+    routes += [_route(path, "GET", "Job") for path in list_routes]
+    facts = {"app": {"framework": "fastapi", "entry": "app.py"},
+             "models": [{"name": "Job", "fields": ["id", "company_id", "title"], "ownership_field": None}],
+             "routes": routes}
+    return app, facts
+
+
+def _shown(job):
+    return {k: v for k, v in job.items() if k != "by"}
+
+
+def _all(jobs, _uid):
+    return [_shown(j) for j in jobs]
+
+
+def _mine(jobs, uid):
+    return [_shown(j) for j in jobs if j["by"] == uid]
+
+
+def test_one_page_of_a_public_list_is_not_a_border_between_companies(tmp_path, capsys):
+    """GET /jobs shows one job per page, oldest first: userA sees only the first job, but
+    so does userB. The same page for everyone is not "each company sees its own"."""
+    app, facts = _job_board({"/jobs": lambda jobs, uid: _all(jobs, uid)[:1]})
+    cells = _scan(app, facts, tmp_path)
+    assert _red(cells) == set()
+    assert cells[("GET", "/jobs/{job_id}", "other")]["status"] == "SAFE"
+    assert "nothing shows the app keeps them apart" in capsys.readouterr().out
+
+
+def test_a_page_that_says_there_are_more_pages_is_not_proof(tmp_path):
+    """Each user's own jobs first, one per page, with a total: it looks like a border both
+    ways round, but the reply itself says the list goes on."""
+    def own_first(jobs, uid):
+        page = sorted(jobs, key=lambda j: j["by"] != uid)[:1]
+        return {"items": _all(page, uid), "total": len(jobs), "next": "/jobs?page=2"}
+
+    app, facts = _job_board({"/jobs": own_first})
+    assert _red(_scan(app, facts, tmp_path)) == set()
+
+
+def test_only_my_jobs_list_next_to_a_public_one_is_not_a_border(tmp_path):
+    """GET /jobs/mine shows each user only their own jobs, GET /jobs shows them all."""
+    app, facts = _job_board({"/jobs/mine": _mine, "/jobs": _all})
+    assert _red(_scan(app, facts, tmp_path)) == set()
+
+
+def test_only_my_jobs_list_alone_proves_nothing(tmp_path):
+    """Only GET /my/jobs: each user sees only their own jobs, but that is a list of the
+    viewer's own objects, not a border between companies, so the rules' guess stays."""
+    app, facts = _job_board({"/my/jobs": _mine})
+    assert _red(_scan(app, facts, tmp_path)) == set()
+
+
+def test_personal_lists_and_more_pages_are_recognised():
+    from engine.core import _is_personal_list, _more_pages
+
+    assert all(map(_is_personal_list, ["/jobs/mine", "/me/jobs", "/my-jobs", "/users/me/invoices", "/jobs/posted"]))
+    assert not any(map(_is_personal_list, ["/jobs", "/invoices", "/company/invoices", "/memos"]))
+    assert _more_pages('{"items": [1], "has_more": true}')
+    assert _more_pages('{"results": [1], "count": 2}')
+    assert not _more_pages('{"items": [1, 2], "total": 2, "next": null}')
+    assert not _more_pages('[1, 2]')
 
 
 class ProjectIn(BaseModel):

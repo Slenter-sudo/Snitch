@@ -3,11 +3,11 @@
   "model": "openai/gpt-oss-120b",
   "totals": {
     "rules": {
-      "found": 8,
+      "found": 10,
       "false_alarms": 0,
-      "real_breaches": 13,
+      "real_breaches": 15,
       "precision": 1.0,
-      "recall": 0.615,
+      "recall": 0.667,
       "tokens": 0,
       "usd": 0.0
     }
@@ -23,8 +23,8 @@
       "false_alarm_cells": [],
       "seconds": {
         "inference": 0.0,
-        "scan": 0.3,
-        "scan_fixed": 0.2
+        "scan": 0.2,
+        "scan_fixed": 0.1
       },
       "llm_inference": {
         "calls": 0,
@@ -81,8 +81,34 @@
       "false_alarm_cells": [],
       "seconds": {
         "inference": 0.0,
-        "scan": 0.3,
-        "scan_fixed": 0.3
+        "scan": 0.2,
+        "scan_fixed": 0.2
+      },
+      "llm_inference": {
+        "calls": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "usd": 0.0
+      },
+      "llm_fixes": {
+        "calls": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "usd": 0.0
+      }
+    },
+    {
+      "app": "b2b (demo_apps/b2b)",
+      "mode": "rules",
+      "real_breaches": 2,
+      "found": 2,
+      "false_alarms": 0,
+      "missed": [],
+      "false_alarm_cells": [],
+      "seconds": {
+        "inference": 0.0,
+        "scan": 0.2,
+        "scan_fixed": 0.2
       },
       "llm_inference": {
         "calls": 0,
@@ -99,8 +125,9 @@
     }
   ],
   "not_run": {
-    "llm run 1": "User: LLM request failed: Error code: 429 - Rate limit reached for model `openai/gpt-oss-120b` on tokens per day (TPD): Limit 200000, Used 200000, Requested 991. Please try again in 7m8.112s.",
-    "llm run 2": "Invoice: LLM request failed: Error code: 429 - Rate limit reached for model `openai/gpt-oss-120b` on tokens per day (TPD): Limit 200000, Used 200000, Requested 1049. Please try again in 7m33.167999999s.",
-    "llm run 3": "Invoice: LLM request failed: Error code: 429 - Rate limit reached for model `openai/gpt-oss-120b` on tokens per day (TPD): Limit 200000, Used 199999, Requested 891. Please try again in 6m24.48s."
-  }
+    "llm run 1": "Prescription: LLM request failed: Error code: 429 - Rate limit reached for model `openai/gpt-oss-120b` on tokens per day (TPD): Limit 200000, Used 198821, Requested 2028. Please try again in 6m6.768s.",
+    "llm run 2": "Invoice: LLM request failed: Error code: 429 - Rate limit reached for model `openai/gpt-oss-120b` on tokens per day (TPD): Limit 200000, Used 198820, Requested 1847. Please try again in 4m48.144s.",
+    "llm run 3": "Invoice: LLM request failed: Error code: 429 - Rate limit reached for model `openai/gpt-oss-120b` on tokens per day (TPD): Limit 200000, Used 198819, Requested 1742. Please try again in 4m2.352s."
+  },
+  "rules_only": false
 }

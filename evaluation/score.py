@@ -291,6 +291,9 @@ def write_report(report: dict[str, Any], path: str) -> None:
               "These are apps we wrote ourselves, so we know every hole; they are not a third-party benchmark.",
               "The LLM's answers vary between runs, so each llm run is listed on its own row; "
               "quote the worst run, not the best one.", ""]
+    if report.get("rules_only"):
+        lines += ["**The llm mode was not run** (`--rules-only`): run `python evaluation/score.py` "
+                  "with the LLM key in .env for its numbers.", ""]
     for mode, reason in (report.get("not_run") or {}).items():
         lines += [f"**{mode} was not measured**: the LLM could not be reached ({reason[:300]}). "
                   "Run `python evaluation/score.py` again later for its numbers.", ""]
@@ -337,6 +340,7 @@ def main() -> int:
         "totals": {mode: totals([r for r in rows if r["mode"] == mode]) for mode in modes},
         "apps": rows,
         "not_run": failed,  # llm modes that could not run, and why
+        "rules_only": args.rules_only,
     }
     os.makedirs(args.out, exist_ok=True)
     with open(os.path.join(args.out, "results.json"), "w", encoding="utf-8") as f:

@@ -1179,17 +1179,51 @@ def _company_field(owner_seed: PlantedObject, other_seed: PlantedObject) -> tupl
     return None
 
 
-def _list_route(obj_name: str, cells: list[dict[str, Any]], facts: dict[str, Any] | None) -> str | None:
-    """A GET route without an id that lists objects of this type (GET /invoices)."""
+# A list of only the viewer's own objects ("my vacancies"): it shows each user only their
+# own, so it looks like a border between companies even when the objects are public.
+_PERSONAL_LIST_WORDS = {"my", "mine", "me", "own", "self", "personal", "posted", "created"}
+# Keys of a paged list's answer that say there is more than this page.
+_MORE_PAGES_KEYS = ("next", "next_page", "next_cursor", "next_url", "has_more", "has_next", "more")
+_TOTAL_KEYS = ("total", "count", "total_count", "total_items")
+
+
+def _list_routes(obj_name: str, cells: list[dict[str, Any]], facts: dict[str, Any] | None) -> list[str]:
+    """GET routes without an id that list objects of this type (GET /invoices), in order."""
+    routes: list[str] = []
     for entry in [*((facts or {}).get("routes") or []), *cells]:
         if (
             isinstance(entry, dict)
             and entry.get("object") == obj_name
             and str(entry.get("method", "")).upper() == "GET"
             and "{" not in str(entry.get("route", ""))
+            and str(entry["route"]) not in routes
         ):
-            return str(entry["route"])
-    return None
+            routes.append(str(entry["route"]))
+    return routes
+
+
+def _is_personal_list(route: str) -> bool:
+    """GET /jobs/mine, /me/jobs, /my-jobs, /jobs/posted: a list of the viewer's own objects."""
+    words = {w for w in re.split(r"[/_\-.]+", route.lower()) if w}
+    return bool(words & _PERSONAL_LIST_WORDS)
+
+
+def _more_pages(body: str) -> bool:
+    """Does a list's answer say it is one page of more (next link, has_more, total > shown)?"""
+    try:
+        data = json.loads(body)
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    if any(data.get(key) for key in _MORE_PAGES_KEYS):
+        return True
+    shown = next((len(v) for v in data.values() if isinstance(v, list)), None)
+    for key in _TOTAL_KEYS:
+        total = data.get(key)
+        if isinstance(total, int) and not isinstance(total, bool) and shown is not None and total > shown:
+            return True
+    return False
 
 
 def _app_keeps_companies_apart(
@@ -1204,22 +1238,41 @@ def _app_keeps_companies_apart(
 ) -> bool | None:
     """Has the app itself shown a border between the two companies?
 
-    True: its list (GET /invoices) as userA shows userA's object but not userB's, so each
-    company sees only its own objects, and one company reading another's by id is a hole.
-    False: the list shows both (the objects are shared or public, like jobs on a job
-    board). None: no list route, or an answer that says nothing.
+    True: its list (GET /invoices) shows each test user their own object and not the
+    other's, BOTH ways round, so each company sees only its own objects, and one company
+    reading another's by id is a hole.
+    False: some list shows both objects to someone (the objects are shared or public, like
+    jobs on a job board).
+    None: nothing to learn. A list only of the viewer's own objects (/jobs/mine) is not
+    looked at for proof, and one page of a longer list proves nothing: a page shows the
+    same objects to everyone, so it fails the both-ways test, and a reply that says there
+    are more pages (next, has_more, total > shown) is not taken as proof either.
     """
-    route = _list_route(obj_name, cells, facts)
-    owner = session.accounts.get("owner")
-    if route is None or owner is None or client is None:
+    viewers = {role: session.accounts.get(role) for role in ("owner", "other")}
+    if client is None or viewers["owner"] is None or viewers["other"] is None:
         return None
-    reply = send(token=owner, method="GET", path=route, base_url=normalized_url, client=client)
-    if reply["status"] != 200:
-        return None
-    body = str(reply["body"])
-    if owner_seed.secret not in body:
-        return None  # the list does not show even the user's own object: nothing to learn
-    return other_seed.secret not in body
+    own = {"owner": owner_seed.secret, "other": other_seed.secret}
+    proof = False
+    for route in _list_routes(obj_name, cells, facts):
+        personal = _is_personal_list(route)
+        apart_here = True
+        for role, token in (*viewers.items(), ("anon", None)):
+            reply = send(token=token, method="GET", path=route, base_url=normalized_url, client=client)
+            if reply["status"] != 200:
+                if role != "anon":  # an anonymous refusal is normal and says nothing
+                    apart_here = False
+                continue
+            body = str(reply["body"])
+            if own["owner"] in body and own["other"] in body:
+                return False  # someone sees both companies' objects in one list: shared
+            if role == "anon" or personal:
+                continue
+            foreign = own["other" if role == "owner" else "owner"]
+            if own[role] not in body or foreign in body or _more_pages(body):
+                apart_here = False
+        if apart_here and not personal:
+            proof = True
+    return True if proof else None
 
 
 def _company_scope(
@@ -1234,7 +1287,9 @@ def _company_scope(
     The code cannot tell "each user has their own company" from "colleagues share one", so
     look at the two test users' planted objects:
     - different companies, AND the app itself keeps them apart (its list shows each company
-      only its own objects): a user of another company must not act on the object. The
+      only its own objects, both ways round; not one page of a longer list, and not a list
+      of only the viewer's own objects like /jobs/mine): a user of another company must
+      not act on the object. The
       rules' guess "any logged-in user may" (tagged NO_OWNER_TAG) becomes DENY for
       "other", so a missing company check turns red. An LLM decision is never changed.
       Different companies alone prove nothing: a job board's jobs belong to companies and
