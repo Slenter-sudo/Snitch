@@ -36,6 +36,7 @@ def _llm_like_matrix(facts):
     """What the LLM decided on the shop: the rules, plus the four things only it understood."""
     cells = infer_intended_matrix_heuristic(facts)
     deny = {("GET", "/orders/{order_id}", "other"), ("PUT", "/employees/{employee_id}/salary", "other"),
+            ("PUT", "/employees/{employee_id}/salary", "owner"),  # neither user is a manager
             ("GET", "/receipts/{receipt_id}", "anon"), ("POST", "/refunds/{refund_id}/approve", "owner")}
     for cell in cells:
         if (cell["method"], cell["route"], cell["role"]) in deny:
@@ -52,14 +53,28 @@ def test_with_the_llm_decisions_all_four_holes_are_found(shop, tmp_path, monkeyp
     monkeypatch.delenv("FIXED", raising=False)
     breaches = {(r["method"], r["route"], r["role"]) for r in _scan(shop, tmp_path, _llm_like_matrix)
                 if r["breach"]}
-    assert {("GET", "/orders/{order_id}", "other"), ("PUT", "/employees/{employee_id}/salary", "other"),
-            ("GET", "/receipts/{receipt_id}", "anon"), ("POST", "/refunds/{refund_id}/approve", "owner")} <= breaches
+    # Every hole evaluation/score.py counts. The two "owner" ones are proven by the change
+    # (status pending -> approved; the salary the write answer shows), not by the owner's
+    # own MARKER, which proves nothing.
+    assert breaches == {
+        ("GET", "/orders/{order_id}", "other"),
+        ("PUT", "/employees/{employee_id}/salary", "other"),
+        ("PUT", "/employees/{employee_id}/salary", "owner"),
+        ("GET", "/receipts/{receipt_id}", "other"),
+        ("GET", "/receipts/{receipt_id}", "anon"),
+        ("POST", "/refunds/{refund_id}/approve", "owner"),
+    }
 
 
 def test_the_rules_alone_miss_them(shop, tmp_path, monkeypatch):
     monkeypatch.delenv("FIXED", raising=False)
     breaches = {(r["method"], r["route"], r["role"]) for r in _scan(shop, tmp_path) if r["breach"]}
-    assert breaches == {("GET", "/receipts/{receipt_id}", "other")}  # the only one they see
+    # The only hole they see: a receipt has user_id, so it is private even though the
+    # route asks for no login (both the other user and someone not logged in read it).
+    assert breaches == {
+        ("GET", "/receipts/{receipt_id}", "other"),
+        ("GET", "/receipts/{receipt_id}", "anon"),
+    }
 
 
 def test_fixed_shop_has_no_breaches(shop, tmp_path, monkeypatch):

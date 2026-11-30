@@ -485,7 +485,9 @@ def test_run_engine_and_cli_with_tokens_work_when_signup_is_disabled(tmp_path, m
     assert len(role_cells) == 4
     for rc in role_cells:
         assert rc["status"] == "UNKNOWN"
-        assert "would change your real account's role" in rc["unknown_reason"]
+        assert rc["unknown_reason"].startswith("skipped with --tokens")
+        if rc["role"] in ("owner", "other"):
+            assert "would change your real account's role" in rc["unknown_reason"]
 
     delete_other = next(
         r for r in results if (r["method"], r["route"], r["role"]) == ("DELETE", "/invoices/{id}", "other")
@@ -699,11 +701,13 @@ def test_engine_plants_and_tests_writes_with_typed_fields(tmp_path):
     by_cell = {(r["method"], r["route"], r["role"]): r for r in results}
     assert by_cell[("GET", "/tickets/{id}", "other")]["status"] == "SAFE"  # planted; the read check works
     assert by_cell[("POST", "/tickets", "owner")]["status"] == "SAFE"  # the create went through
-    # The hole: the other user's PUT reaches the app (HTTP 200, not 422). The engine does not
-    # yet read the object back after a PUT, so it says UNKNOWN, not BREACH (as before this change).
+    # The hole: the other user's PUT reaches the app (HTTP 200, not 422), and reading the
+    # ticket back as its owner shows the PROBE word, so the change is proven: BREACH.
     put = by_cell[("PUT", "/tickets/{id}", "other")]
-    assert put["status"] == "UNKNOWN" and "HTTP 200" in put["unknown_reason"]
-    assert tickets[1]["kind"] == "bug" and tickets[1]["hours"] == 1  # the planted ticket was really changed
+    assert put["status"] == "BREACH" and put["http_status"] == 200
+    # It changed its own fresh copy, not the shared planted ticket.
+    assert "MARKER-" in str(tickets[1])
+    assert any(t["kind"] == "bug" and t["hours"] == 1 for t in tickets.values())
 
 
 def test_secret_still_lands_when_the_only_text_field_is_nested():

@@ -21,3 +21,5 @@ Each app is scanned as written and again with FIXED=1 (any red cell there is a f
 
 Cost uses US$0.15 / US$0.6 per 1M input / output tokens (Groq price, checked 2026-11-29); the token counts are exact.
 These are apps we wrote ourselves, so we know every hole; they are not a third-party benchmark.
+
+**The llm row above is ONE run.** The LLM's answers vary between runs: in 6 repeated runs on the shop, 4 found all 6 holes and 2 missed one. So "11 / 11" is the best case, not a guarantee. `score.py` now runs the llm mode 3 times by default (`--runs N`) and lists each run on its own row; rerun it before quoting numbers. After the prompt and matrix-check changes (owner may always read their own object; approve-type actions are staff-only), a manual check of 6 more shop runs: the last 3 found all 6 holes each, the FIXED=1 shop gave 0 false alarms; still a small sample.

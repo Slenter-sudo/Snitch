@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import sys
 from collections.abc import Iterable
 from dataclasses import replace
@@ -25,7 +26,13 @@ from engine.coverage import (
 from engine.http_utils import _extract_auth_headers, _resolve_path
 from engine.orchestrator import DEFAULT_CELL_TIMEOUT, run_blocking_cells, unknown_result
 from extractor.parser import extract_from_repo
-from inference.agent import derive_action_name, infer_intended_matrix, validate_intended_matrix
+from inference.agent import (
+    InferenceError,
+    derive_action_name,
+    infer_intended_matrix,
+    is_admin_path,
+    validate_intended_matrix,
+)
 from oracle.verdict import verdict
 from reporter.fixer import populate_fixes
 from reporter.poc import build_repro
@@ -34,6 +41,7 @@ from provisioner.core import (
     ProvisionError,
     fresh_user,
     new_marker,
+    new_probe,
     provision,
     send_fixing_types,
     write_seed_json,
@@ -49,7 +57,7 @@ def _is_admin_or_bfla_route(route_entry: dict[str, Any], action: str) -> bool:
     request_model = str(route_entry.get("request_model") or "").lower()
     return (
         any("admin" in g for g in guards)
-        or route_path.startswith("/admin")
+        or is_admin_path(route_path)
         or action == "update_role"
         or "role" in request_model
     )
@@ -96,27 +104,19 @@ def build_cells_from_facts(
                         "intended": "ALLOW",
                     }
                 )
-                cells.append(
-                    {
-                        "object": obj_name,
-                        "action": "read",
-                        "route": route_path,
-                        "method": "GET",
-                        "role": "other",
-                        "intended": "DENY",
-                    }
-                )
                 if requires_auth:
-                    cells.append(
-                        {
-                            "object": obj_name,
-                            "action": "read",
-                            "route": route_path,
-                            "method": "GET",
-                            "role": "anon",
-                            "intended": "DENY",
-                        }
-                    )
+                    # A route that needs no login is public: reading it is no breach.
+                    for denied_role in ("other", "anon"):
+                        cells.append(
+                            {
+                                "object": obj_name,
+                                "action": "read",
+                                "route": route_path,
+                                "method": "GET",
+                                "role": denied_role,
+                                "intended": "DENY",
+                            }
+                        )
             elif method == "DELETE":
                 cells.append(
                     {
@@ -223,8 +223,13 @@ def load_intended_matrix(
 ) -> list[dict[str, Any]]:
     """Load intended_matrix.json from disk or a list and validate against the Snitch contract."""
     if isinstance(matrix_or_path, (str, os.PathLike)):
-        with open(matrix_or_path, "r", encoding="utf-8") as f:
-            raw_cells = json.load(f)
+        try:
+            with open(matrix_or_path, "r", encoding="utf-8") as f:
+                raw_cells = json.load(f)
+        except (OSError, ValueError) as exc:
+            raise InferenceError(
+                f"could not read the saved matrix {os.fspath(matrix_or_path)}: {exc}"
+            ) from exc
     else:
         raw_cells = matrix_or_path
     return validate_intended_matrix(raw_cells, facts=facts)
@@ -363,19 +368,33 @@ def evaluate_cell(
     secret: str,
     curl_cmd: str = "",
     object_changed: bool | None = True,
+    leak_secret: str = "",
+    authenticated: bool | None = None,
 ) -> dict[str, Any]:
-    """Evaluate a single HTTP response via the oracle and return a results.json entry."""
+    """Evaluate a single HTTP response via the oracle and return a results.json entry.
+
+    authenticated: whether the request carried a user's token (default: every role but anon).
+    """
     method = cell["method"].upper()
     intended = cell["intended"].upper()
     is_write = is_write_method(method)
+    if authenticated is None:
+        authenticated = cell.get("role") != "anon"
 
-    secret_found = bool(secret and response_body and secret in response_body)
+    secret_found = bool(
+        response_body
+        and ((secret and secret in response_body) or (leak_secret and leak_secret in response_body))
+    )
     status = verdict(
         response={"status": http_status, "body": response_body},
         secret=secret,
         write=is_write,
         intended=intended,
         object_changed=object_changed,
+        leak_secret=leak_secret,
+        authenticated=authenticated,
+        # A 404 can only mean "you may not see it" when the path names an object.
+        not_found_is_refusal="{" in str(cell.get("route", "")),
     )
     breach = status == "BREACH"
     poc = (
@@ -416,6 +435,7 @@ def _open_target_session(
     facts: dict[str, Any] | None = None,
     tokens: dict[str, str] | Iterable[str] | str | None = None,
     tokens_file: str | os.PathLike[str] | None = None,
+    repo_path: str | None = None,
 ) -> tuple[httpx.Client, Any]:
     """Connect to the running target HTTP server (trying 127.0.0.1 for localhost) or fail loudly."""
     for candidate_url in _candidate_urls(normalized_url):
@@ -442,10 +462,11 @@ def _open_target_session(
             raise
 
     port = urlsplit(normalized_url).port or 8000
-    raise ProvisionError(
-        f"Target not reachable at {normalized_url}, start it with: "
-        f"uvicorn target_app.main:app --host 127.0.0.1 --port {port}"
-    )
+    hint = "start the app there first"
+    if repo_path is None or os.path.abspath(repo_path) == REPO_ROOT:
+        # Scanning Snitch's own folder means the demo app, so name its start command.
+        hint = f"start the demo app with: uvicorn target_app.main:app --host 127.0.0.1 --port {port}"
+    raise ProvisionError(f"Target not reachable at {normalized_url}, {hint}")
 
 
 def _build_curl_cmd(
@@ -685,6 +706,8 @@ def _is_role_bfla_cell(cell: dict[str, Any]) -> bool:
     return cell.get("action") == "update_role" or cell["route"].rstrip("/").endswith("/role")
 
 
+_PATH_PARAM = re.compile(r"\{[^{}]+\}")
+
 _ID_OR_OWNER_FIELDS = {
     "id",
     "owner_id",
@@ -744,9 +767,6 @@ def _build_write_payload(
                 payload[field_name] = secret
         if payload:
             return payload
-
-    if obj_name == "Invoice":
-        return {"amount": 1, "note": secret}
     return None
 
 
@@ -798,8 +818,6 @@ def _plant_extra_object(
     if owner_account is None:
         return None
     create_route = _find_create_route_for_object(obj_name, all_cells, facts)
-    if create_route is None and obj_name == "Invoice":
-        create_route = "/invoices"
     if create_route is None:
         return None
 
@@ -835,6 +853,7 @@ def _plant_extra_object(
     return PlantedObject(
         object=obj_name, id=obj_id, owner_role="owner", secret=secret,
         create_route=create_route, create_body=payload,
+        create_reply=data if isinstance(data, dict) else None,
     )
 
 
@@ -880,9 +899,15 @@ def _execute_cell(
     target_obj = session.objects.get(cell["object"])
     owner_acc = session.accounts.get("owner")
     other_acc = session.accounts.get("other")
-    if target_obj is not None:
+    if target_obj is not None and role == "owner":
+        # The owner may see their own MARKER, so it proves nothing here. On a route without
+        # an id (a list, say) the other user's MARKER is what the owner must not see.
+        cell_secret = _foreign_secret(session, cell["object"], "owner")
+    elif target_obj is not None:
         cell_secret = target_obj.secret
-    elif cell["object"] == "User":
+    elif cell["object"] == "User" and not getattr(session, "injected_tokens", False):
+        # With --tokens the accounts' emails are placeholders that never appear in a reply,
+        # so there is nothing to look for: the cell stays UNKNOWN instead of a false SAFE.
         canary_acc = other_acc if role == "owner" else owner_acc
         cell_secret = canary_acc.email if canary_acc is not None and canary_acc.email else ""
     else:
@@ -923,14 +948,27 @@ def _execute_cell(
     if target_obj is None:
         return {"status": None, "body": ""}, False, "", ""
 
-    cell_secret = target_obj.secret
+    # The owner's own object: its MARKER is no secret to them. A red owner cell (a normal
+    # user doing a staff-only thing to their own object) must be proven by the change.
+    cell_secret = "" if role == "owner" else target_obj.secret
     resolved_path = _resolve_path(cell["route"], object_id=target_obj.id)
+    read_route = _find_read_route(cell, all_cells, facts) if is_write_method(method) else None
+    # How the object looks before the write (read twice: fields that differ between the two
+    # reads, like a view counter or a timestamp, are ignored when comparing afterwards).
+    before = (
+        _snapshot(read_route, target_obj, owner_acc, normalized_url, active_client)
+        if method != "DELETE"
+        else None
+    )
     # PUT / PATCH always carry a body; a POST like /orders/{id}/items only when facts.json
     # says it takes one (POST /refunds/{id}/approve takes none).
     takes_body = method in ("PUT", "PATCH") or (
         method == "POST" and bool(_route_request_model(cell, facts))
     )
-    write_payload = _build_write_payload(cell, facts=facts) if takes_body else None
+    # A unique word goes into the text fields, so a later read can tell whether the
+    # write really changed the object.
+    probe = new_probe()
+    write_payload = _build_write_payload(cell, facts=facts, secret=probe) if takes_body else None
     # If the app answers 422 "wrong type" for our guessed body, fix those fields and resend.
     resp, write_payload = send_fixing_types(
         lambda body: send(
@@ -945,21 +983,22 @@ def _execute_cell(
         _status_and_body,
         write_payload,
         amount=1,
+        text=probe,
     )
-    object_changed = False
+    object_changed: bool | None = False
     if is_write_method(method) and resp["status"] in (200, 201, 204):
-        if method == "DELETE":
-            verify_resp = send(
-                token=session.accounts.get("owner"),
-                method="GET",
-                path=cell["route"],
-                object_id=target_obj,
-                base_url=normalized_url,
-                client=active_client,
-            )
-            object_changed = verify_resp["status"] == 404
-        else:
-            object_changed = None
+        object_changed = _verify_write(
+            method,
+            target_obj,
+            owner_acc,
+            normalized_url,
+            active_client,
+            read_route,
+            probe=probe if probe in json.dumps(write_payload) else None,
+            before=before,
+            write_payload=write_payload,
+            write_reply=resp,
+        )
 
     curl_cmd = _build_curl_cmd(
         normalized_url,
@@ -970,6 +1009,159 @@ def _execute_cell(
         json_body=write_payload,
     )
     return resp, object_changed, curl_cmd, cell_secret
+
+
+def _find_read_route(
+    cell: dict[str, Any],
+    all_cells: list[dict[str, Any]] | None,
+    facts: dict[str, Any] | None,
+) -> str | None:
+    """A GET route that reads one object of this cell's type: the same path if it has a
+    GET, otherwise any GET route for the object with exactly one id in its path."""
+    routes = [
+        (str(r.get("route", "")), str(r.get("method", "")).upper(), r.get("object"))
+        for r in [*((facts or {}).get("routes") or []), *(all_cells or [])]
+        if isinstance(r, dict)
+    ]
+    if any(route == cell["route"] and method == "GET" for route, method, _ in routes):
+        return cell["route"]
+    for route, method, obj in routes:
+        if method == "GET" and obj == cell.get("object") and len(_PATH_PARAM.findall(route)) == 1:
+            return route
+    return None
+
+
+def _foreign_secret(session: Any, obj_name: str, role: str) -> str:
+    """The MARKER of the same kind of object planted by the OTHER test user ("" if none)."""
+    foreign_role = "other" if role == "owner" else "owner"
+    for seed in getattr(session, "seeds", []):
+        if seed.object == obj_name and seed.owner_role == foreign_role:
+            return seed.secret
+    return ""
+
+
+def _json_dict(reply: dict[str, Any], ok_statuses: tuple[int, ...] = (200,)) -> dict[str, Any] | None:
+    """The answer as a JSON object, or None (other status, not JSON, or not an object)."""
+    if reply.get("status") not in ok_statuses:
+        return None
+    try:
+        data = json.loads(str(reply.get("body", "")))
+    except (ValueError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _read_as(
+    account: Any, read_route: str, target_obj: PlantedObject, normalized_url: str, client: httpx.Client
+) -> dict[str, Any]:
+    return send(
+        token=account,
+        method="GET",
+        path=read_route,
+        object_id=target_obj,
+        base_url=normalized_url,
+        client=client,
+    )
+
+
+def _snapshot(
+    read_route: str | None,
+    target_obj: PlantedObject,
+    owner: Any,
+    normalized_url: str,
+    client: httpx.Client,
+) -> tuple[dict[str, Any], set[str]] | None:
+    """The object as its owner reads it, plus the fields that change by themselves.
+
+    Two reads in a row: a field that differs between them (a view counter, a "last seen"
+    time) is volatile, so it can never count as "the write changed it".
+    """
+    if read_route is None or owner is None:
+        return None
+    first = _json_dict(_read_as(owner, read_route, target_obj, normalized_url, client))
+    second = _json_dict(_read_as(owner, read_route, target_obj, normalized_url, client))
+    if first is None or second is None:
+        return None
+    volatile = {key for key in set(first) | set(second) if first.get(key) != second.get(key)}
+    return second, volatile
+
+
+def _reply_shows_change(
+    write_reply: dict[str, Any] | None,
+    target_obj: PlantedObject,
+    write_payload: dict[str, Any] | None,
+    shown_by_read: set[str],
+) -> bool:
+    """The write's own answer shows this object with a field set to the value we sent,
+    and that field had a different value when the object was made.
+
+    Only fields the owner's read does not show count: when the read shows a field, the
+    read is the proof, not what the write answered.
+    """
+    if not write_payload or write_reply is None or not target_obj.create_reply:
+        return False
+    data = _json_dict(write_reply, ok_statuses=(200, 201))
+    if data is None or str(data.get("id")) != str(target_obj.id):
+        return False
+    created = target_obj.create_reply
+    for field_name, sent in write_payload.items():
+        if field_name in shown_by_read or field_name not in data or field_name not in created:
+            continue
+        if data[field_name] == sent and created[field_name] != sent:
+            return True
+    return False
+
+
+def _verify_write(
+    method: str,
+    target_obj: PlantedObject,
+    owner: Any,
+    normalized_url: str,
+    active_client: httpx.Client,
+    read_route: str | None,
+    *,
+    probe: str | None = None,
+    before: tuple[dict[str, Any], set[str]] | None = None,
+    write_payload: dict[str, Any] | None = None,
+    write_reply: dict[str, Any] | None = None,
+) -> bool | None:
+    """After an accepted write, check whether the object really changed.
+
+    True: proven changed. DELETE: the owner now gets 404. Other writes: the owner's read
+        shows the PROBE word, or a field differs from the read before the write, or the
+        write's own answer shows a value we sent in a field the read never shows.
+    False: proven unchanged. Only for DELETE: the object is still there.
+    None: not proven either way, which the oracle turns into UNKNOWN, never SAFE. That
+        includes "the read does not show the PROBE word": the app may simply not show
+        that field.
+    """
+    if method == "DELETE":
+        if read_route is None or owner is None:
+            return None
+        status = _read_as(owner, read_route, target_obj, normalized_url, active_client)["status"]
+        if status == 404:
+            return True
+        return False if status == 200 else None
+
+    shown_by_read: set[str] = set()
+    if read_route is not None and owner is not None:
+        reply = _read_as(owner, read_route, target_obj, normalized_url, active_client)
+        if reply["status"] == 200:
+            if probe and probe in str(reply["body"]):
+                return True
+            after = _json_dict(reply)
+            if after is not None:
+                shown_by_read = set(after)
+                if before is not None:
+                    snapshot, volatile = before
+                    if any(
+                        key not in volatile and key in after and after[key] != value
+                        for key, value in snapshot.items()
+                    ):
+                        return True
+    if _reply_shows_change(write_reply, target_obj, write_payload, shown_by_read):
+        return True
+    return None
 
 
 _PLAN_KEYS = ("object", "action", "route", "method", "role", "intended", "reason", "confidence")
@@ -1035,6 +1227,7 @@ def run_engine(
                 facts=loaded_facts,
                 tokens=tokens,
                 tokens_file=tokens_file,
+                repo_path=repo_path,
             )
             active_client = owned_client
         else:
@@ -1062,9 +1255,60 @@ def run_engine(
                 if planted is not None:
                     session.objects[obj_name] = planted
 
+        # Objects whose single-object read is DENY for "other": they are private, so no
+        # other user's copy may show up anywhere, not even in an allowed list.
+        private_objects = {
+            c.get("object")
+            for c in cells
+            if str(c.get("method", "")).upper() == "GET"
+            and "{" in str(c.get("route", ""))
+            and c.get("role") == "other"
+            and str(c.get("intended", "")).upper() == "DENY"
+        }
+
+        def leak_secret_for(cell: dict[str, Any]) -> str:
+            """For an allowed request without an id (e.g. a list): a MARKER it must not show."""
+            obj_name = cell.get("object")
+            role = cell.get("role")
+            if (
+                str(cell.get("intended", "")).upper() != "ALLOW"
+                or "{" in str(cell.get("route", ""))
+                or obj_name not in private_objects
+                or role not in ("owner", "other", "anon")
+            ):
+                return ""
+            foreign_role = "other" if role == "owner" else "owner"
+            if obj_name == "User":
+                if getattr(session, "injected_tokens", False):
+                    return ""  # placeholder emails: nothing real to look for
+                acc = session.accounts.get(foreign_role)
+                return acc.email if acc is not None and acc.email else ""
+            for seed in session.seeds:
+                if seed.object == obj_name and seed.owner_role == foreign_role:
+                    return seed.secret
+            return ""
+
         def run_one_cell(cell: dict[str, Any]) -> dict[str, Any]:
             result = with_unknown_reason(cell, test_one_cell(cell))
             planted = session.objects.get(cell.get("object"))
+            if (
+                result["breach"]
+                and result["method"] == "DELETE"
+                and "{" in str(cell.get("route", ""))
+            ):
+                # The scan really deleted its object. Plant one more, so the curl and the
+                # "Run it yourself" commands point at an object that still exists.
+                spare = _plant_extra_object(
+                    str(cell.get("object")), active_client, session, cells, loaded_facts
+                )
+                if spare is not None:
+                    result["poc"]["curl"] = _build_curl_cmd(
+                        normalized_url,
+                        _resolve_path(cell["route"], object_id=spare.id),
+                        "DELETE",
+                        cell["role"],
+                        has_auth=cell["role"] != "anon",
+                    )
             repro = build_repro(
                 result,
                 normalized_url,
@@ -1084,7 +1328,10 @@ def run_engine(
             if getattr(session, "injected_tokens", False) and _is_role_bfla_cell(cell):
                 return unknown_result(
                     cell,
-                    "skipped with --tokens: would change your real account's role",
+                    "skipped with --tokens: no throw-away user to aim the role change at "
+                    "(sign-up is not used)"
+                    if cell["role"] == "anon"
+                    else "skipped with --tokens: would change your real account's role",
                 )
             if (
                 "{" in str(cell.get("route", ""))
@@ -1093,19 +1340,28 @@ def run_engine(
             ):
                 return unknown_result(cell, missing_object_reason(obj_name or "object"))
             if (
-                method == "DELETE"
-                and str(cell.get("intended", "")).upper() == "ALLOW"
-                and cell.get("role") in ("owner", "admin")
+                len(_PATH_PARAM.findall(str(cell.get("route", "")))) > 1
+                and not _is_role_bfla_cell(cell)
             ):
-                # An allowed delete really deletes, so it gets its own copy of the object.
-                # The planted object stays alive: later cells, and a judge running the
-                # "Run it yourself" commands after the scan, still find it (and its MARKER).
+                # Only one planted id is known; filling every {param} with it would hit
+                # a wrong path, and the 404 would look SAFE.
+                return unknown_result(
+                    cell, "the route has more than one id in its path; Snitch can fill only one"
+                )
+            if (
+                is_write_method(method)
+                and "{" in str(cell.get("route", ""))
+                and not _is_role_bfla_cell(cell)
+            ):
+                # Every write on an object gets its own fresh copy of it. Otherwise a delete
+                # (or an overwrite of the MARKER) by one cell hides a hole from the next one,
+                # and the shared object a judge uses after the scan would be gone.
                 fresh_obj = _plant_extra_object(
                     obj_name, active_client, session, cells, loaded_facts
                 )
                 if fresh_obj is None:
                     return unknown_result(
-                        cell, f"could not create a separate {obj_name} for this delete"
+                        cell, f"could not create a separate {obj_name} for this write"
                     )
                 cell_session = replace(session, objects={**session.objects, obj_name: fresh_obj})
             if (
@@ -1134,9 +1390,39 @@ def run_engine(
                 secret=cell_secret,
                 curl_cmd=curl_cmd,
                 object_changed=object_changed,
+                leak_secret=leak_secret_for(cell),
             )
             if result["status"] == "UNKNOWN" and resp.get("unknown_reason"):
                 result["unknown_reason"] = resp["unknown_reason"]
+            if (
+                result["status"] == "SAFE"
+                and result["http_status"] == 404
+                and cell["role"] != "owner"
+                and "{" in str(cell.get("route", ""))
+                and not _is_role_bfla_cell(cell)
+            ):
+                # A 404 is a refusal only if the path is right and the object is there. If
+                # its owner gets 404 on the same path too, the path is wrong (a missing router
+                # prefix, say): nothing proven. For a write the owner sends the same method
+                # without a body: on this cell's own fresh copy of the object, so nothing
+                # shared is touched. A real path answers 2xx, 403 or 422 then, never 404.
+                target = cell_session.objects.get(obj_name)
+                owner = session.accounts.get("owner")
+                if target is not None and owner is not None:
+                    check = send(
+                        token=owner,
+                        method=method,
+                        path=cell["route"],
+                        object_id=target,
+                        base_url=normalized_url,
+                        client=active_client,
+                    )
+                    if check["status"] == 404:
+                        result["status"] = "UNKNOWN"
+                        result["unknown_reason"] = (
+                            "its owner gets 404 on this path too, so the path is probably "
+                            "wrong (for example a missing router prefix)"
+                        )
             return result
 
         emit({"type": "plan", "cells": [_plan_entry(c) for c in cells]})
@@ -1175,7 +1461,15 @@ def run_engine(
     breaches = sum(1 for item in results if item["breach"])
     print(f"The {output_file} file records {len(results)} cells ({breaches} BREACH)")
     print(f"Coverage: {coverage_line(coverage)}")
-    emit({"type": "done", "coverage": coverage})
+    for role in ("owner", "other", "admin"):
+        answered = [r for r in results if r["role"] == role and r["http_status"] is not None]
+        if answered and all(r["http_status"] == 401 for r in answered):
+            print(
+                f"Warning: the app answered 401 to every request as {role}: its login token "
+                "was not accepted, so those cells are grey. Check the token.",
+                file=sys.stderr,
+            )
+    emit({"type": "done", "coverage": coverage, "results_file": output_file})
     for item in coverage["unmapped"]:
         print(f"  unmapped: {item['method']} {item['route']} ({item['reason']})")
     print("Well done. Core is working")
@@ -1183,7 +1477,6 @@ def run_engine(
 
 
 run_hardcoded_engine = run_engine
-run_herdcoded_engine = run_engine
 
 
 if __name__ == "__main__":

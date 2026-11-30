@@ -50,6 +50,10 @@ IGNORED_REPO_DIRS = {
 }
 
 
+class ExtractionError(RuntimeError):
+    """No FastAPI app could be found or read in the given repository."""
+
+
 def _extract_model_fields(model_cls: type) -> list[str]:
     """Extract field names from SQLAlchemy, Pydantic, dataclass, or plain Python classes."""
     table = getattr(model_cls, "__table__", None)
@@ -338,7 +342,7 @@ def extract_routes_to_facts(
                     "object": matched_model["name"] if matched_model else None,
                     "path_params": path_params,
                     "request_model": request_model,
-                    "requires_auth": bool(guards),
+                    "requires_auth": _guards_require_auth(guards),
                     "guards": guards,
                     "ownership_field": (
                         matched_model["ownership_field"] if matched_model else None
@@ -860,6 +864,269 @@ def _ast_route_decorator_info(
     return path_node.value, ordered_methods, dec
 
 
+# --- is a guard a login check? ------------------------------------------------------------
+# A dependency is not automatically a login check: Depends(get_db) only opens a database
+# session. "requires_auth" is true only when some guard really checks who is calling.
+# Names are split into words (get_current_user -> get, current, user; CurrentUser -> current,
+# user) and compared word by word, so "author_stats" is not "auth".
+_AUTH_WORDS = {
+    "auth", "authn", "authz", "authenticate", "authenticated", "authorize", "authorized",
+    "authorization", "login", "logged", "signed", "token", "tokens", "jwt", "oauth", "oauth2",
+    "bearer", "apikey", "principal", "credential", "credentials", "permission", "permissions",
+    "perm", "perms", "scope", "scopes", "security", "secure", "guard", "protect", "protected",
+    "verify", "require", "requires", "admin", "admins", "superuser", "staff", "role", "roles",
+    "user", "current", "me", "whoami", "account", "member", "customer", "patient", "owner",
+    "identity",
+}
+# A word that says the dependency hands out a resource, not the caller:
+# get_user_db, get_account_repo, user_session_factory are not login checks.
+_NON_AUTH_WORDS = {
+    "db", "database", "session", "sessions", "repo", "repository", "dao", "store", "storage",
+    "settings", "config", "configuration", "cache", "engine", "client", "conn", "connection",
+    "pool", "redis", "queue", "logger", "log", "paginate", "pagination", "page", "uow",
+    "transaction", "tx", "factory", "service", "mailer", "s3", "bucket",
+}
+_AUTH_SECURITY_CLASSES = {
+    "OAuth2PasswordBearer", "OAuth2AuthorizationCodeBearer", "HTTPBearer", "HTTPBasic",
+    "HTTPDigest", "APIKeyHeader", "APIKeyCookie", "APIKeyQuery", "HTTPAuthorizationCredentials",
+    "HTTPBasicCredentials", "SecurityScopes",
+}
+_AUTH_STATUS_NAMES = {"HTTP_401_UNAUTHORIZED", "HTTP_403_FORBIDDEN"}
+
+
+def _name_words(name: str) -> list[str]:
+    """get_current_user -> [get, current, user]; CurrentUser -> [current, user]; api_key -> [apikey]."""
+    words = [
+        w.lower()
+        for part in re.split(r"[^A-Za-z0-9]+", name)
+        for w in re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+", part)
+    ]
+    joined: list[str] = []
+    for word in words:  # api + key -> apikey, o + auth -> oauth
+        if joined and (joined[-1], word) in (("api", "key"), ("o", "auth")):
+            joined[-1] += word
+        else:
+            joined.append(word)
+    return joined
+
+
+def is_auth_guard_name(guard_name: str) -> bool:
+    """True if a guard's name says it checks the caller (get_current_user, require_admin, ...).
+
+    Not when a word says it hands out a resource (get_user_db, get_account_repo).
+    """
+    words = set(_name_words(guard_name.split("(", 1)[0]))
+    if words & _NON_AUTH_WORDS:
+        return False
+    return bool(words & _AUTH_WORDS)
+
+
+def _function_checks_caller(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """True if the function's code itself checks who calls: it reads the Authorization
+    header, uses a FastAPI security scheme, or answers 401 / 403."""
+    for node in ast.walk(fn_node):
+        if isinstance(node, ast.Name) and node.id in _AUTH_SECURITY_CLASSES:
+            return True
+        if isinstance(node, ast.Attribute) and (
+            node.attr in _AUTH_SECURITY_CLASSES or node.attr in _AUTH_STATUS_NAMES
+        ):
+            return True
+        if isinstance(node, ast.arg) and node.arg.lower() in ("authorization", "x_api_key", "api_key"):
+            return True
+        if isinstance(node, ast.Call):  # HTTPException(401, ...) / HTTPException(status_code=403)
+            values = [*node.args, *(kw.value for kw in node.keywords if kw.arg == "status_code")]
+            if any(isinstance(v, ast.Constant) and v.value in (401, 403) for v in values):
+                return True
+    return False
+
+
+def _guards_require_auth(
+    guards: list[str],
+    func_map: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] | None = None,
+) -> bool:
+    """True if at least one guard is a login check (by its code, or else by its name)."""
+    for guard in guards:
+        base = guard.split("(", 1)[0]
+        fn_node = (func_map or {}).get(base)
+        if fn_node is not None and _function_checks_caller(fn_node):
+            return True
+        if is_auth_guard_name(guard):
+            return True
+    return False
+
+
+# --- APIRouter prefixes ---------------------------------------------------------------------
+# @router.get("/notes") on router = APIRouter(prefix="/api") is served at /api/notes, and
+# app.include_router(router, prefix="/v1") adds another prefix in front. Routers can sit in
+# other files and be included into other routers; all of that is followed here.
+RouterKey = tuple[str, str]  # (file path, variable name)
+
+
+def _const_str(node: ast.AST | None) -> str | None:
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+
+def _call_kw(call: ast.Call, name: str) -> ast.AST | None:
+    return next((kw.value for kw in call.keywords if kw.arg == name), None)
+
+
+def _deps_from_list(node: ast.AST | None) -> list[str]:
+    deps: list[str] = []
+    if isinstance(node, (ast.List, ast.Tuple)):
+        for elt in node.elts:
+            if dep := _ast_extract_depends_call(elt):
+                deps.append(dep)
+    return deps
+
+
+def _module_file(
+    module: str | None, level: int, from_file: str, parsed_paths: list[str]
+) -> str | None:
+    """Find the parsed file for an imported module (absolute or relative import)."""
+    parts = [p for p in (module or "").split(".") if p]
+    if level:
+        base = os.path.dirname(from_file)
+        for _ in range(level - 1):
+            base = os.path.dirname(base)
+        stem = os.path.join(base, *parts) if parts else base
+        wanted = [os.path.normcase(stem + ".py"), os.path.normcase(os.path.join(stem, "__init__.py"))]
+        return next((p for p in parsed_paths if os.path.normcase(p) in wanted), None)
+    if not parts:
+        return None
+    tail = "/".join(parts)
+    for path in parsed_paths:
+        norm = path.replace("\\", "/")
+        if norm.endswith(f"/{tail}.py") or norm.endswith(f"/{tail}/__init__.py"):
+            return path
+    return None
+
+
+class _RouterMap:
+    """Every APIRouter in the parsed files, with the full prefix and guards it adds."""
+
+    def __init__(self, parsed_files: list[tuple[str, ast.Module]]) -> None:
+        self.parsed_paths = [path for path, _ in parsed_files]
+        self.own: dict[RouterKey, tuple[str, list[str]]] = {}  # own prefix, own dependencies
+        self.app_vars: dict[str, set[str]] = {}  # file -> variables holding FastAPI()
+        self.imports: dict[str, dict[str, tuple[str | None, str | None]]] = {}
+        includes: list[tuple[str, ast.AST, ast.AST, str, list[str]]] = []
+
+        for path, tree in parsed_files:
+            self.imports[path] = self._collect_imports(path, tree)
+            for node in tree.body:
+                target, value = None, None
+                if isinstance(node, ast.Assign) and len(node.targets) == 1:
+                    target, value = node.targets[0], node.value
+                elif isinstance(node, ast.AnnAssign):
+                    target, value = node.target, node.value
+                if not (isinstance(target, ast.Name) and isinstance(value, ast.Call)):
+                    continue
+                call_name = _ast_node_name(value.func)
+                if call_name == "APIRouter":
+                    prefix = _const_str(_call_kw(value, "prefix")) or ""
+                    self.own[(path, target.id)] = (prefix, _deps_from_list(_call_kw(value, "dependencies")))
+                elif call_name == "FastAPI":
+                    self.app_vars.setdefault(path, set()).add(target.id)
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "include_router"
+                    and node.args
+                ):
+                    includes.append((
+                        path,
+                        node.func.value,
+                        node.args[0],
+                        _const_str(_call_kw(node, "prefix")) or "",
+                        _deps_from_list(_call_kw(node, "dependencies")),
+                    ))
+
+        # child router -> (parent router or None for the app, include prefix, include deps)
+        self.parent: dict[RouterKey, tuple[RouterKey | None, str, list[str]]] = {}
+        # An include_router(...) whose router we cannot name (e.g. `for r in routers:
+        # app.include_router(r)`): then we cannot tell which routers are unused, so all count.
+        self.unresolved_include = False
+        for path, parent_expr, child_expr, prefix, deps in includes:
+            child = self.resolve(path, child_expr)
+            if child is None:
+                self.unresolved_include = True
+                continue
+            if child in self.parent:
+                continue
+            self.parent[child] = (self.resolve(path, parent_expr), prefix, deps)
+
+    def _collect_imports(
+        self, path: str, tree: ast.Module
+    ) -> dict[str, tuple[str | None, str | None]]:
+        """local name -> (file it comes from, name in that file; None = the module itself)."""
+        names: dict[str, tuple[str | None, str | None]] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                module_file = _module_file(node.module, node.level, path, self.parsed_paths)
+                for alias in node.names:
+                    local = alias.asname or alias.name
+                    sub = node.module + "." + alias.name if node.module else alias.name
+                    sub_file = _module_file(sub, node.level, path, self.parsed_paths)
+                    if sub_file is not None:  # from pkg import users  -> the module users.py
+                        names[local] = (sub_file, None)
+                    else:  # from pkg.users import router  -> router in users.py
+                        names[local] = (module_file, alias.name)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    local = alias.asname or alias.name.split(".")[0]
+                    if alias.asname:
+                        names[local] = (_module_file(alias.name, 0, path, self.parsed_paths), None)
+        return names
+
+    def resolve(self, path: str, expr: ast.AST) -> RouterKey | None:
+        """Which router an expression in `path` names (router, users.router, api_router)."""
+        if isinstance(expr, ast.Name):
+            if (path, expr.id) in self.own:
+                return (path, expr.id)
+            src_file, src_name = self.imports.get(path, {}).get(expr.id, (None, None))
+            if src_file is not None and src_name is not None and (src_file, src_name) in self.own:
+                return (src_file, src_name)
+            return None
+        if isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name):
+            src_file, src_name = self.imports.get(path, {}).get(expr.value.id, (None, None))
+            if src_file is not None and src_name is None and (src_file, expr.attr) in self.own:
+                return (src_file, expr.attr)
+        return None
+
+    def is_served(self, key: RouterKey, _seen: frozenset[RouterKey] = frozenset()) -> bool:
+        """True if the router reaches the app: included into it, or into a router that is.
+
+        A router nobody includes is dead code: the app does not answer its routes.
+        """
+        if self.unresolved_include:
+            return True
+        if key in _seen or key not in self.parent:
+            return False
+        parent_key = self.parent[key][0]
+        return parent_key is None or self.is_served(parent_key, _seen | {key})
+
+    def full(self, key: RouterKey, _seen: frozenset[RouterKey] = frozenset()) -> tuple[str, list[str]]:
+        """(full prefix, dependencies) that the router adds to each of its routes."""
+        own_prefix, own_deps = self.own[key]
+        if key in _seen or key not in self.parent:
+            return own_prefix, list(own_deps)
+        parent_key, include_prefix, include_deps = self.parent[key]
+        parent_prefix, parent_deps = (
+            self.full(parent_key, _seen | {key}) if parent_key is not None else ("", [])
+        )
+        return parent_prefix + include_prefix + own_prefix, parent_deps + include_deps + own_deps
+
+    def for_decorator(self, path: str, dec_call: ast.Call) -> tuple[RouterKey | None, str, list[str]]:
+        """The router a route decorator belongs to, and the prefix / guards it adds."""
+        owner = dec_call.func.value if isinstance(dec_call.func, ast.Attribute) else None
+        key = self.resolve(path, owner) if owner is not None else None
+        if key is None:
+            return None, "", []
+        prefix, deps = self.full(key)
+        return key, prefix, deps
+
+
 def _ast_extract_from_candidate(
     candidate: str, repo_abs: str, output_file: str
 ) -> dict[str, Any] | None:
@@ -876,11 +1143,12 @@ def _ast_extract_from_candidate(
 
     class_infos = _ast_collect_class_infos(parsed_files)
     pydantic_names = {name for name, info in class_infos.items() if info["is_pydantic"]}
+    routers = _RouterMap(parsed_files)
 
     raw_routes: list[dict[str, Any]] = []
     request_model_names: set[str] = set()
 
-    def _scan_file_routes(file_path: str, tree: ast.Module) -> None:
+    def _scan_file_routes(file_path: str, tree: ast.Module, routers_only: bool = False) -> None:
         rel_file = os.path.relpath(file_path, repo_abs).replace("\\", "/")
         for fn_node in _iter_ast_defs_in_order(tree):
             if not fn_node.decorator_list:
@@ -891,6 +1159,12 @@ def _ast_extract_from_candidate(
                 if dec_info is None:
                     continue
                 route_path, methods, dec_call = dec_info
+                router_key, router_prefix, router_deps = routers.for_decorator(file_path, dec_call)
+                if routers_only and router_key is None:
+                    continue
+                if router_key is not None and not routers.is_served(router_key):
+                    continue  # a router that is never included: the app has no such route
+                route_path = router_prefix + route_path
                 path_params = PATH_PARAM_PATTERN.findall(route_path)
                 path_param_set = set(path_params)
 
@@ -906,7 +1180,18 @@ def _ast_extract_from_candidate(
                         request_model_names.add(type_name)
                         break
 
-                guards = _ast_collect_function_guards(fn_node, func_map, decorator_call=dec_call)
+                # Guards of the router (APIRouter(dependencies=[...]) / include_router(...,
+                # dependencies=[...])) run before the route's own ones.
+                router_guards: list[str] = []
+                for dep in router_deps:
+                    router_guards.append(dep)
+                    dep_fn = func_map.get(dep.split("(", 1)[0])
+                    if dep_fn is not None:
+                        router_guards.extend(_ast_collect_function_guards(dep_fn, func_map))
+                guards = list(dict.fromkeys(
+                    router_guards
+                    + _ast_collect_function_guards(fn_node, func_map, decorator_call=dec_call)
+                ))
                 raw_routes.append(
                     {
                         "route": route_path,
@@ -920,9 +1205,12 @@ def _ast_extract_from_candidate(
 
     candidate_path, candidate_tree = parsed_files[0]
     _scan_file_routes(candidate_path, candidate_tree)
-    if not raw_routes:
-        for extra_path, extra_tree in parsed_files[1:]:
-            _scan_file_routes(extra_path, extra_tree)
+    candidate_has_routes = bool(raw_routes)
+    # Routes on APIRouters in other files (routers/users.py and so on) belong to the app too.
+    # If the app file itself has no routes, every route decorator in the other files counts
+    # (for example @app.get in a routes.py that imports the app).
+    for extra_path, extra_tree in parsed_files[1:]:
+        _scan_file_routes(extra_path, extra_tree, routers_only=candidate_has_routes)
 
     explicit_models = _ast_extract_explicit_models(parsed_files, class_infos)
     if explicit_models is not None:
@@ -969,7 +1257,9 @@ def _ast_extract_from_candidate(
                     "object": matched_model["name"] if matched_model else None,
                     "path_params": list(raw["path_params"]),
                     "request_model": raw["request_model"],
-                    "requires_auth": bool(guards),
+                    # Only a guard that checks the caller means "login needed":
+                    # Depends(get_db) alone does not.
+                    "requires_auth": _guards_require_auth(guards, func_map),
                     "guards": list(guards),
                     "ownership_field": (
                         matched_model["ownership_field"] if matched_model else None
@@ -991,7 +1281,7 @@ def _ast_extract_from_candidate(
 def extract_from_repo(
     repo_path: str, output_file: str = "output/facts.json"
 ) -> dict[str, Any]:
-    """Discover a FastAPI app in repo_path statically via AST or fall back to the mock target."""
+    """Discover a FastAPI app in repo_path statically via AST; raise ExtractionError if none."""
     repo_abs = os.path.abspath(repo_path)
     candidates: list[str] = []
 
@@ -1017,13 +1307,11 @@ def extract_from_repo(
         if facts is not None:
             return facts
 
-    print("Warning: no FastAPI target found in repository, falling back to built-in mock target")
-    mock_app, mock_models, mock_entry = build_mock_target()
-    return extract_routes_to_facts(
-        mock_app,
-        output_file=output_file,
-        models=mock_models,
-        entry=mock_entry,
+    # Never fall back to a built-in sample app here: the scan would then report on routes
+    # that do not exist in the scanned code. build_mock_target() stays for tests.
+    raise ExtractionError(
+        f"no FastAPI app found in {repo_abs} (looked for a .py file that calls FastAPI()); "
+        "check the --repo path"
     )
 
 

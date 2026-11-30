@@ -61,6 +61,10 @@ class ProvisionError(RuntimeError):
     """The target app did not let us create or log in a test user, or plant an object."""
 
 
+class TokenRejected(ProvisionError):
+    """The app answered 401 to a request made with a test user's token."""
+
+
 @dataclass
 class Account:
     role: str
@@ -82,6 +86,9 @@ class PlantedObject:
     secret: str
     create_route: str | None = None  # how it was made, so a repro script can make its own
     create_body: dict[str, Any] | None = None
+    # The app's answer when it was made: what the object looked like before any write
+    # test touched it (used to prove that a write changed a field the GET never shows).
+    create_reply: dict[str, Any] | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -121,6 +128,11 @@ def new_run_id() -> str:
 def new_marker() -> str:
     """A unique secret we plant and later search for in responses: MARKER- + 6 hex chars."""
     return f"MARKER-{uuid.uuid4().hex[:6]}"
+
+
+def new_probe() -> str:
+    """A unique word a write test puts into an object, to check later that it changed."""
+    return f"PROBE-{uuid.uuid4().hex[:6]}"
 
 
 def _fail(what: str, response: httpx.Response) -> ProvisionError:
@@ -287,21 +299,22 @@ def _coerce_facts(facts: dict[str, Any] | str | os.PathLike[str] | None) -> dict
 
 
 def _create_routes_from_facts(facts: dict[str, Any] | None) -> list[tuple[str, str]]:
-    """Return [(object_name, post_route), ...] for creatable non-User objects in facts.json."""
+    """Return [(object_name, post_route), ...] for creatable non-User objects in facts.json.
+
+    Only routes that are really in facts.json: nothing is guessed. Without facts at all
+    (`python -m provisioner` against the demo app) it plants the demo app's invoice.
+    """
     if facts is None:
         return [("Invoice", "/invoices")]
 
     targets: list[tuple[str, str]] = []
     seen_targets: set[tuple[str, str]] = set()
-    references_invoice = False
 
     for route_entry in facts.get("routes") or []:
         if not isinstance(route_entry, dict):
             continue
         obj_name = route_entry.get("object")
         route_path = str(route_entry.get("route") or "")
-        if obj_name == "Invoice" or "/invoices" in route_path:
-            references_invoice = True
         method = str(route_entry.get("method", "")).upper()
         path_params = route_entry.get("path_params") or []
         if (
@@ -317,18 +330,7 @@ def _create_routes_from_facts(facts: dict[str, Any] | None) -> list[tuple[str, s
         if key not in seen_targets:
             seen_targets.add(key)
             targets.append(key)
-
-    if targets:
-        return targets
-
-    for model in facts.get("models") or []:
-        if isinstance(model, dict) and model.get("name") == "Invoice":
-            references_invoice = True
-            break
-
-    if references_invoice:
-        return [("Invoice", "/invoices")]
-    return []
+    return targets
 
 
 def _build_seed_payload(
@@ -525,6 +527,8 @@ def plant_object(
         )
     else:
         response = client.post(route, json=body, headers=owner.headers)
+    if response.status_code == 401:
+        raise TokenRejected(f"{label} failed: HTTP 401 {response.text[:200]}")
     if response.status_code not in (200, 201):
         raise _fail(label, response)
     data = _json(response, label)
@@ -548,6 +552,7 @@ def plant_object(
     return PlantedObject(
         object=object_name, id=object_id, owner_role=owner.role, secret=secret,
         create_route=route, create_body=body,
+        create_reply=data if isinstance(data, dict) else None,
     )
 
 
@@ -610,6 +615,7 @@ def provision(
     for obj_name, create_route in _create_routes_from_facts(facts_dict):
         if obj_name in session.objects:
             continue
+        planting_as = "userA"
         try:
             owner_seed = plant_object(
                 client,
@@ -618,6 +624,7 @@ def provision(
                 route=create_route,
                 facts=facts_dict,
             )
+            planting_as = "userB"
             other_seed = plant_object(
                 client,
                 session.accounts["other"],
@@ -625,6 +632,22 @@ def provision(
                 route=create_route,
                 facts=facts_dict,
             )
+        except TokenRejected as exc:
+            if session.injected_tokens:
+                # A wrong or expired token would only give grey cells: stop and say so
+                # instead of scanning with it. (Raised here, it is not caught below.)
+                raise ProvisionError(
+                    f"the {planting_as} token was not accepted: the app answered 401 when it "
+                    f"was used to create a new {obj_name} (POST {create_route}). Check --tokens / "
+                    "--tokens-file / SNITCH_TOKENS (wrong or expired token?)"
+                ) from exc
+            if facts_dict is None:
+                raise
+            print(
+                f"Warning: skipping provisioning for {obj_name} ({create_route}): {exc}",
+                file=sys.stderr,
+            )
+            continue
         except ProvisionError as exc:
             if facts_dict is None:
                 raise

@@ -22,7 +22,7 @@ def test_rules_mode_scores_every_app_and_never_calls_the_llm(tmp_path, monkeypat
     # The holes the built-in rules can see are all found, with no false alarm anywhere
     # (also none on the FIXED=1 versions).
     assert rows["main demo"]["found"] == 3 and rows["clinic"]["found"] == 2
-    assert rows["shop"]["found"] == 1  # the shop's other holes need the LLM
+    assert rows["shop"]["found"] == 2  # both receipt holes; the shop's other holes need the LLM
     assert report["totals"]["rules"]["false_alarms"] == 0
     assert report["totals"]["rules"]["tokens"] == 0
     assert (tmp_path / "results.md").read_text(encoding="utf-8").startswith("# Snitch: precision")

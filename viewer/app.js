@@ -545,7 +545,8 @@ function handleLiveEvent(event) {
     state.coverage = event.coverage && typeof event.coverage === "object" ? event.coverage : null;
     renderCoverage();
     if (state.detailsCell) renderDetails(state.detailsCell); // "writing…" becomes the final state
-    setLiveSource("Live scan · finished (saved to output/results.json)", true);
+    const savedTo = typeof event.results_file === "string" && event.results_file ? event.results_file : "results.json";
+    setLiveSource(`Live scan · finished (saved to ${savedTo})`, true);
   } else if (event.type === "error") {
     live.done = true;
     setLiveSource("Live scan · stopped", true);

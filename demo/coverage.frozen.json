@@ -1,0 +1,18 @@
+{
+    "tested": 15,
+    "unknown": 5,
+    "breaches": 3,
+    "unmapped_count": 2,
+    "unmapped": [
+        {
+            "method": "POST",
+            "route": "/signup",
+            "reason": "sign-up / login route (Snitch uses it to create the test users)"
+        },
+        {
+            "method": "POST",
+            "route": "/login",
+            "reason": "sign-up / login route (Snitch uses it to create the test users)"
+        }
+    ]
+}

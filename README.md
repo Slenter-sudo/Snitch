@@ -76,6 +76,14 @@ Run step 2 again: now every square that was red turns green.
 
 The scan itself takes under a second, so the page shows the results 0.15 s apart to make them easy to follow. Add `--pace 0` for the real speed, `--no-open` if you want to open the link yourself, or `--no-live` to only print the result.
 
+**Using your own tokens.** If the app's sign-up can't be driven by code, give Snitch two existing users' tokens instead. It skips sign-up, still plants its own objects, and skips role changes so your real accounts keep their roles:
+
+```bash
+python cli.py run --repo . --url :8000 --tokens userA=<token> userB=<token>
+```
+
+You can also add `admin=<token>`, put the same `KEY=VALUE` lines (or a JSON object) in a file and pass `--tokens-file`, or set `SNITCH_TOKENS`. If the app answers 401 when Snitch plants its objects with a token, the scan stops and says which token was not accepted. A token that stops working later turns its squares grey, and the console warns you.
+
 To look at a saved result later, serve the folder:
 
 ```bash
@@ -89,15 +97,17 @@ Then go to http://127.0.0.1:8080/viewer/. For the saved example: http://127.0.0.
 - `cli.py` runs the whole scan.
 - `target_app/` is the demo app with the planted holes ([more](target_app/README.md)).
 - `extractor/` reads the app's code (without running it) and lists its routes in `facts.json`.
-- `inference/` decides who should be allowed to do what (`intended_matrix.json`). With an OpenAI key in `.env` it asks a small LLM; without one it uses simple rules. The console says which one was used.
+- `inference/` decides who should be allowed to do what (`intended_matrix.json`). With an LLM key in `.env` (`SNITCH_LLM_API_KEY`, plus `SNITCH_LLM_BASE_URL` and `SNITCH_LLM_MODEL` for any OpenAI-compatible provider such as Groq; `OPENAI_API_KEY` also works) it asks a small LLM; without one it uses simple rules. With `--matrix` it uses a saved `intended_matrix.json` instead. The console says which one was used.
 - `provisioner/` creates the test users and plants the secrets.
 - `engine/` sends the requests, up to 50 at the same time, and runs the live page.
 - `oracle/` decides for each answer: leak, safe or unknown. The LLM never decides this.
 - `viewer/` is the results page ([more](viewer/README.md)).
 - `contracts/` describes the JSON files that the parts pass to each other ([more](contracts/README.md)).
 - `demo/` has a saved scan result, so the results page can be shown without running a scan.
+- `demo_apps/` has two more demo apps with known holes: a clinic and a shop ([more](demo_apps/shop/README.md)). Scan them with `--repo demo_apps/<name>`.
+- `evaluation/` measures precision, recall and LLM cost on the demo apps (`python evaluation/score.py`; it rewrites `evaluation/results.json` and `results.md`).
 - `tests/` has the tests. They start what they need by themselves.
-- `reporter/` writes, for each red square, commands you can paste into a terminal to see the leak yourself.
+- `reporter/` writes, for each red square, commands you can paste into a terminal to see the leak yourself, and a suggested one-line fix.
 - `conftest.py` lets the tests import the project, and `requirements.txt` lists the packages.
 
 The scan writes these files to `output/` (Git ignores this folder):
@@ -116,10 +126,16 @@ python -m pytest
 
 ## What does not work yet
 
-- There is no automatic fix suggestion yet.
-- Only FastAPI apps are supported, and only routes added directly to `app`. Routes added through `APIRouter` with a prefix get the wrong path.
+- Fix suggestions are one line each. With an LLM key they come from `SNITCH_FIX_MODEL` (or, if that is not set, the same model as `SNITCH_LLM_MODEL`); without a key, from simple rules. The LLM is sent the route's code and the server's answer, so with `--tokens` on a real app it may see real data.
+- Test users are created through `POST /signup` and `POST /login` with an email and a password. Apps that sign up another way need `--tokens`.
+- Routes with more than one id in the path (like `/projects/{project_id}/notes/{id}`) stay grey.
+- Only FastAPI apps are supported. Routes on `APIRouter`s are found with their prefixes (`APIRouter(prefix=...)`, `include_router(..., prefix=...)`, routers in other files and routers inside routers) when the prefix is written as plain text in the code; a prefix built at run time (from a setting, say) is not. A router that is never included in the app is skipped, because the app does not serve its routes (unless routers are included in a way Snitch cannot follow, like a loop; then all are kept). If Snitch still calls a wrong path and the app answers 404, Snitch repeats the request as the object's owner: if the owner gets 404 too, the square stays grey, never green.
+- A route counts as "needs a login" only when one of its dependencies checks the caller: it reads the `Authorization` header, uses a FastAPI security scheme, answers 401 / 403, or has a login word in its name (`get_current_user`, `require_admin`, `verify_jwt`). Names are compared word by word, and a word like `db`, `session`, `repo` or `settings` means "hands out a resource", so `Depends(get_db)` or `Depends(get_user_db)` alone does not count.
 - Role changes (BFLA) are found for routes that end in `/role`. Other kinds of admin-only actions are only checked by reading them, not by trying them.
-- For changes like PUT, Snitch cannot yet check what changed, so those squares stay grey.
+- A square turns red or green only on proof; everything else stays grey. So a read that is answered with 200 but without the planted secret is grey (the app may have shown the object in a form Snitch cannot see), and so is a 401 for a logged-in test user (its token was not accepted).
+- After a write (PUT, PATCH, POST on an object) Snitch reads the object as its owner before and after. It is red when the read shows the `PROBE-…` word the write put in, when a field changed, or when the write's own answer shows a value Snitch sent in a field the read never shows. It is never green: if no change is seen (for example the app does not show that field), the square stays grey. A DELETE is green only when the owner can still read the object afterwards. Without a GET route for the object the change often cannot be checked, and the square stays grey unless the answer shows the planted secret.
+- On "owner" squares the owner's own `MARKER-…` proves nothing (they may see it), so a red owner square (a normal user doing a staff-only thing to their own object) needs a proven change.
+- The LLM's answers vary a little between runs. For a live demo, scan once, keep `output/intended_matrix.json`, and pass it with `--matrix` (same answers every time, no LLM wait).
 
 ## Safety
 

@@ -108,6 +108,10 @@ def derive_action_name(route_entry: dict[str, Any]) -> str:
     if method == "GET":
         base = "read" if (path_params or param_indices) else "list"
     elif method == "POST":
+        if param_indices:
+            # POST on an existing object is an action on it, not a create:
+            # POST /refunds/{id}/approve -> "approve".
+            return tail_slug or "post"
         base = "create"
     elif method == "DELETE":
         base = "delete"
@@ -424,6 +428,11 @@ def validate_intended_matrix(
             row = row_by_key.get((cell["object"], cell["action"]))
             if row is None:
                 continue
+            # The engine sends requests to the cell's route, so it must be the real one.
+            # (object, action) points to exactly one route in the code: if the LLM copied
+            # the route or method wrong, take them from the code and keep its decision.
+            cell["route"] = row["route"]
+            cell["method"] = row["method"]
             cap: float | None = None
             if row.get("ownership_parent") and cell["role"] in ("owner", "other"):
                 cap = 0.65 if cell["role"] == "owner" else 0.60
@@ -441,6 +450,52 @@ def validate_intended_matrix(
                 ):
                     cell["reason"] = f"{VERIFY_TAG} {cell['reason']}"
 
+        # On a route without an object id (e.g. POST /refunds, GET /orders) "owner" and
+        # "other" are the same kind of caller: a normal logged-in user, and no object of
+        # anyone's is named. So they must get the same answer. An LLM sometimes says DENY for
+        # "other" there, which only adds grey cells; follow the "owner" decision.
+        by_key = {(c["object"], c["action"], c["role"]): c for c in normalized}
+        for row in expected_rows:
+            owner_cell = by_key.get((row["object"], row["action"], "owner"))
+            if (
+                row["method"] == "GET"
+                and "{" in row["route"]
+                and (row.get("ownership_field") or _has_person_reference(facts, row["object"]))
+                and not row.get("ownership_parent")
+                and not _is_admin_only_row(row)
+                and owner_cell is not None
+                and owner_cell["intended"] == "DENY"
+            ):
+                # An owner reading their own object is the whole point of owning it. A DENY
+                # here would turn the normal 200 into a false red cell.
+                owner_cell["intended"] = "ALLOW"
+                owner_cell["reason"] = f"The owner can read their own {row['object']}."
+            anon_cell = by_key.get((row["object"], row["action"], "anon"))
+            if anon_cell is not None and anon_cell["intended"] == "ALLOW":
+                # Whatever someone who is not logged in may do, a logged-in user may do too.
+                # A DENY there would make the same harmless answer red for one and green
+                # for the other.
+                for role in ("owner", "other"):
+                    user_cell = by_key.get((row["object"], row["action"], role))
+                    if user_cell is not None and user_cell["intended"] == "DENY":
+                        user_cell["intended"] = "ALLOW"
+                        user_cell["reason"] = (
+                            f"Anyone may {row['action']} without logging in, so a logged-in "
+                            f"user ({role}) may too."
+                        )
+                        user_cell["confidence"] = anon_cell["confidence"]
+            if "{" in row["route"]:
+                continue
+            owner_cell = by_key.get((row["object"], row["action"], "owner"))
+            other_cell = by_key.get((row["object"], row["action"], "other"))
+            if owner_cell and other_cell and other_cell["intended"] != owner_cell["intended"]:
+                other_cell["intended"] = owner_cell["intended"]
+                other_cell["reason"] = (
+                    f"Same as owner: on {row['method']} {row['route']} no one's object is "
+                    f"involved, so any normal user is treated alike."
+                )
+                other_cell["confidence"] = owner_cell["confidence"]
+
         normalized.sort(
             key=lambda c: (
                 row_order[(c["object"], c["action"])],
@@ -449,6 +504,44 @@ def validate_intended_matrix(
         )
 
     return normalized
+
+
+def _has_person_reference(facts: dict[str, Any], object_name: str) -> bool:
+    """True if the model has an `<x>_id` field that is not another object of the app.
+
+    customer_id, patient_id, member_id...: the object belongs to a person, even though the
+    field is not one of the owner names Snitch knows. project_id (a Project model) does not count.
+    """
+    models = [m for m in facts.get("models", []) if isinstance(m, dict) and m.get("name")]
+    model_slugs = {_slugify(str(m["name"])) for m in models}
+    person_slugs = {"user", "account", "customer", "patient", "member", "client", "person"}
+    for model in models:
+        if model["name"] != object_name:
+            continue
+        for field_name in model.get("fields") or []:
+            text = str(field_name)
+            if not text.endswith("_id") or len(text) <= 3:
+                continue
+            ref = _slugify(text[:-3])
+            if ref in person_slugs or ref not in model_slugs:
+                return True
+    return False
+
+
+def is_admin_path(route_path: Any) -> bool:
+    """True if a path has an "admin" segment: /admin/users, but also /api/v1/admin/users."""
+    return "admin" in [seg.lower() for seg in str(route_path or "").strip("/").split("/")]
+
+
+def _is_admin_only_row(row: dict[str, Any]) -> bool:
+    """Admin-scoped by its guards, path, action or request body (same test as the rules)."""
+    guards = [str(g).lower() for g in row.get("guards") or []]
+    return (
+        any("admin" in g for g in guards)
+        or is_admin_path(row.get("route"))
+        or row.get("action") == "update_role"
+        or "role" in str(row.get("request_model") or "").lower()
+    )
 
 
 def _decide_cell_policy(row: dict[str, Any], role: str) -> tuple[str, str, float]:
@@ -466,15 +559,40 @@ def _decide_cell_policy(row: dict[str, Any], role: str) -> tuple[str, str, float
 
     is_admin_only = (
         any("admin" in g for g in guards)
-        or route_path.startswith("/admin")
+        or is_admin_path(route_path)
         or action == "update_role"
         or "role" in request_model
+    )
+
+    # Owned by a person (owner_id / user_id / tenant_id), named by its id: private data,
+    # even when the code forgot to ask for a login. Authored content (author_id) is not.
+    privately_owned = bool(
+        ownership_field
+        and path_params
+        and not ownership_parent
+        and ownership_field not in AUTHOR_OWNERSHIP_FIELDS
     )
 
     if role == "anon":
         if requires_auth or is_admin_only:
             return ("DENY", f"Route {route_path} requires an authenticated user.", 0.98)
+        if privately_owned:
+            return (
+                "DENY",
+                f"{VERIFY_TAG} {obj_name} has {ownership_field}, so it belongs to a user, but "
+                f"{route_path} asks for no login; someone who is not logged in should not {action} it.",
+                0.65,
+            )
         return ("ALLOW", f"Route {route_path} does not require authentication.", 0.9)
+
+    if not requires_auth and not is_admin_only and not privately_owned:
+        # Anyone may call it without logging in, so the code treats it as public: a
+        # logged-in user may too (otherwise a public page would turn into a red cell).
+        return (
+            "ALLOW",
+            f"Route {route_path} needs no login, so it is public and {role} may {action} {obj_name} too.",
+            0.85,
+        )
 
     if is_admin_only:
         if role == "admin":
@@ -593,6 +711,7 @@ def _backfill_missing_cells(
 
 RATE_LIMIT_RETRIES = 3  # how many times to wait and try again after "429 too many requests"
 MAX_RATE_LIMIT_WAIT = 60.0
+GIVE_UP_AFTER_WAIT = 120.0  # the provider asks for a longer wait: stop instead
 _sleep = time.sleep  # tests replace it, so they never really wait
 _TRY_AGAIN = re.compile(r"try again in\s+(?:(\d+)m)?\s*([\d.]+)\s*(ms|s)?", re.IGNORECASE)
 
@@ -610,6 +729,10 @@ def rate_limit_wait(exc: Exception) -> float | None:
         return 10.0
     minutes, amount, unit = match.groups()
     seconds = float(amount) / (1000 if unit == "ms" else 1) + 60 * int(minutes or 0)
+    if seconds > GIVE_UP_AFTER_WAIT:
+        # e.g. a daily token limit ("try again in 12m14s"): a few 60 s waits cannot help,
+        # so fail now with the provider's message instead of waiting for minutes.
+        return None
     return min(seconds + 0.5, MAX_RATE_LIMIT_WAIT)
 
 
@@ -696,6 +819,12 @@ def _call_llm_for_matrix(
         "2) Routes operating on an instance of a user-owned resource (models with a direct ownership_field OR "
         "transitive ownership through a parent model via ownership_parent / <parent>_id foreign keys or parent path parameters) "
         "should ALLOW owner and admin, and DENY other users. "
+        "Routes WITHOUT an object id in the path (creating a new object, or listing) involve no one's existing object, "
+        "so owner and other are both just normal logged-in users there and must get the SAME answer "
+        "(e.g. any logged-in user may create their own order or refund request). "
+        "Decision or workflow actions on an object (approve, reject, verify, publish, refund, assign, close, and similar) "
+        "mean someone judges the object, so its owner judging their own request is a conflict of interest: "
+        "these are staff-only (ALLOW admin, DENY owner, other and anon) even when the route has no admin guard. "
         "3) Administrative, privilege-management, or moderation operations and admin-scoped endpoints "
         "should ALLOW admin only and DENY owner, other, and anon. "
         "4) Calibrate confidence: use >= 0.90 when guards or direct ownership_field are explicit; "
