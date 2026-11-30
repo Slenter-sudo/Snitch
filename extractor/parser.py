@@ -91,13 +91,23 @@ REQUEST_DTO_SUFFIXES = ("Body", "Request", "Response", "Schema", "Create", "Upda
 PYDANTIC_BASE_NAMES = {"BaseModel", "SQLModel"}
 ORM_BASE_NAMES = {"Base", "DeclarativeBase", "SQLModel"}
 PATH_PARAM_PATTERN = re.compile(r"\{([^{}:]+)(?::[^{}]+)?\}")
+# Never app code, at any depth (a folder with pyvenv.cfg is a virtualenv too, any name).
 IGNORED_REPO_DIRS = {
     ".git",
     "__pycache__",
     "venv",
     ".venv",
-    "env",
     "tests",
+    "node_modules",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
+    "site-packages",
+}
+# Snitch's own folders: skipped only when Snitch scans its own repo (`--repo .`, the demo
+# app). In any other repo a package may well be called contracts/, engine/ or demo/.
+SNITCH_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SNITCH_OWN_DIRS = {
     "extractor",
     "inference",
     "provisioner",
@@ -110,8 +120,24 @@ IGNORED_REPO_DIRS = {
     "demo_apps",  # second demo apps: scan them with --repo demo_apps/<name>
     "evaluation",
     "output",
-    "node_modules",
 }
+
+
+def _skip_dir(parent: str, name: str) -> bool:
+    """True for a folder that never holds the scanned app's code (see the sets above)."""
+    if name in IGNORED_REPO_DIRS:
+        return True
+    if os.path.isfile(os.path.join(parent, name, "pyvenv.cfg")):
+        return True  # a virtualenv, whatever it is called (env/, .env-3.12/, ...)
+    same_as_snitch = os.path.normcase(os.path.abspath(parent)) == os.path.normcase(SNITCH_ROOT)
+    return same_as_snitch and name in SNITCH_OWN_DIRS
+
+
+def _walk_repo(top: str):
+    """os.walk over the folders that may hold the app's code, in a stable order."""
+    for root, dirs, files in os.walk(top):
+        dirs[:] = sorted(d for d in dirs if not _skip_dir(root, d))
+        yield root, dirs, files
 
 
 class ExtractionError(RuntimeError):
@@ -554,8 +580,7 @@ def _parse_repo_files(candidate_file: str, repo_abs: str) -> list[tuple[str, ast
     for top in dict.fromkeys([candidate_dir, os.path.abspath(repo_abs)]):
         if not os.path.isdir(top):
             continue
-        for root, dirs, files in os.walk(top):
-            dirs[:] = sorted(d for d in dirs if d not in IGNORED_REPO_DIRS)
+        for root, _dirs, files in _walk_repo(top):
             for filename in sorted(files):
                 if not filename.endswith(".py"):
                     continue
@@ -1251,10 +1276,9 @@ class _RouterMap:
         return key, prefix, deps
 
 
-def _ast_extract_from_candidate(
-    candidate: str, repo_abs: str, output_file: str
-) -> dict[str, Any] | None:
-    """Extract app metadata, models, and routes statically from a FastAPI file via AST."""
+def _ast_extract_from_candidate(candidate: str, repo_abs: str) -> dict[str, Any] | None:
+    """Extract app metadata, models, and routes statically from a FastAPI file via AST
+    (facts.json as a dict; extract_from_repo writes the one it picks)."""
     parsed_files = _parse_repo_files(candidate, repo_abs)
     if not parsed_files:
         return None
@@ -1442,25 +1466,24 @@ def _ast_extract_from_candidate(
             )
 
     entry = os.path.relpath(candidate, repo_abs).replace("\\", "/")
-    print("Launching the static route extractor")
     facts: dict[str, Any] = {
         "app": {"framework": "fastapi", "entry": entry},
         "models": models_data,
         "routes": routes_data,
     }
-    return _write_facts(facts, output_file)
+    return facts
 
 
 def extract_from_repo(
     repo_path: str, output_file: str = "output/facts.json"
 ) -> dict[str, Any]:
     """Discover a FastAPI app in repo_path statically via AST; raise ExtractionError if none."""
+    print("Launching the static route extractor")
     repo_abs = os.path.abspath(repo_path)
     candidates: list[str] = []
 
     if os.path.isdir(repo_abs):
-        for root, dirs, files in os.walk(repo_abs):
-            dirs[:] = sorted(d for d in dirs if d not in IGNORED_REPO_DIRS)
+        for root, _dirs, files in _walk_repo(repo_abs):
             for filename in sorted(files):
                 if not filename.endswith(".py"):
                     continue
@@ -1475,10 +1498,29 @@ def extract_from_repo(
         )
     )
 
+    # The first app (main.py / app.py first) that has routes; an app with none (a FastAPI()
+    # in a settings file, say) is used only when no app has any.
+    chosen: dict[str, Any] | None = None
+    chosen_file: str | None = None
     for candidate in candidates:
-        facts = _ast_extract_from_candidate(candidate, repo_abs, output_file)
-        if facts is not None:
-            return facts
+        facts = _ast_extract_from_candidate(candidate, repo_abs)
+        if facts is None:
+            continue
+        if chosen is None or (not chosen["routes"] and facts["routes"]):
+            chosen, chosen_file = facts, candidate
+        if chosen["routes"]:
+            break
+
+    if chosen is not None:
+        others = [c for c in candidates if c != chosen_file]
+        if others:
+            rel = lambda p: os.path.relpath(p, repo_abs).replace("\\", "/")  # noqa: E731
+            print(
+                f"Note: {len(candidates)} FastAPI apps in {repo_path}; scanning {rel(chosen_file)}. "
+                f"Not scanned: {', '.join(rel(p) for p in others)} "
+                "(to scan one of them, pass its folder as --repo)"
+            )
+        return _write_facts(chosen, output_file)
 
     # Never fall back to a built-in sample app here: the scan would then report on routes
     # that do not exist in the scanned code. build_mock_target() stays for tests.

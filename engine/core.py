@@ -483,20 +483,33 @@ def preflight(
     tokens: dict[str, str] | Iterable[str] | str | None = None,
     tokens_file: str | os.PathLike[str] | None = None,
     repo_path: str | None = None,
+    admin_email: str | None = None,
+    admin_password: str | None = None,
 ) -> None:
     """Cheap checks before anything slow or paid (like the LLM): the app answers at all,
-    and the tokens given (if any) are well formed. Raises ProvisionError."""
-    resolve_tokens(tokens=tokens, tokens_file=tokens_file)  # format, both users, not the same
+    the tokens given (if any) are well formed, and the admin login (if given) works.
+    Raises ProvisionError."""
+    if bool(admin_email) != bool(admin_password):
+        raise ProvisionError("give both --admin-email and --admin-password, or neither")
+    parsed_tokens = resolve_tokens(tokens=tokens, tokens_file=tokens_file)  # format, both users, not the same
+    # The scan logs the admin in only when no admin token was given (provisioner.provision).
+    check_admin = bool(admin_email) and not (parsed_tokens and "admin" in parsed_tokens)
     normalized_url = _normalize_base_url(base_url)
     for candidate_url in _candidate_urls(normalized_url):
-        try:
-            with httpx.Client(base_url=candidate_url, timeout=5) as probe_client:
+        with httpx.Client(base_url=candidate_url, timeout=5) as probe_client:
+            try:
                 probe_client.get("/")  # any HTTP answer (even 404) means the app is there
-            return
-        except httpx.ConnectError:
-            continue
-        except httpx.HTTPError:
-            return  # it answered something (a timeout on "/" is not "nothing is there")
+            except httpx.ConnectError:
+                continue
+            except httpx.HTTPError:
+                pass  # it answered something (a timeout on "/" is not "nothing is there")
+            if check_admin:
+                # A wrong admin password is found now, not after the LLM spent its tokens.
+                try:
+                    login(probe_client, str(admin_email), str(admin_password), "admin")
+                except httpx.HTTPError as exc:
+                    raise ProvisionError(f"login as admin failed: {exc}") from exc
+        return
     raise _unreachable(normalized_url, repo_path)
 
 
@@ -666,7 +679,8 @@ def _verify_role_change_via_get(
                     parsed = None
                 found_role = _extract_role_from_user_payload(parsed, target_id)
                 if found_role is not None:
-                    return found_role == "admin"
+                    # "ADMIN", "Admin": apps store the role in any case (an enum's name, say).
+                    return found_role.strip().lower() == "admin"
                 if use_access and candidate_path in admin_only:
                     return True  # the fresh token opens a route only admins may open
             elif verify_resp["status"] == 403 and use_access and candidate_path in admin_only:

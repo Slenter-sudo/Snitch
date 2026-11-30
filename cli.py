@@ -153,7 +153,14 @@ def run_scan(args: argparse.Namespace, feed: LiveFeed | None = None) -> bool:
         status("Checking the app and the tokens")
         if args.matrix:
             load_intended_matrix(args.matrix)  # readable and well formed (checked against the code later)
-        preflight(args.url, tokens=args.tokens, tokens_file=args.tokens_file, repo_path=args.repo)
+        preflight(
+            args.url,
+            tokens=args.tokens,
+            tokens_file=args.tokens_file,
+            repo_path=args.repo,
+            admin_email=args.admin_email,
+            admin_password=args.admin_password,
+        )
         status("Reading the code")
         extract_from_repo(args.repo, output_file=facts_path)
         if args.matrix:
