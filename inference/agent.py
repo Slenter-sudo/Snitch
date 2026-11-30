@@ -31,10 +31,10 @@ AUTHOR_OWNERSHIP_FIELDS = ("author_id", "creator_id", "created_by")
 DIRECT_OWNERSHIP_CANDIDATES = (
     "owner_id",
     "user_id",
-    "tenant_id",
     *AUTHOR_OWNERSHIP_FIELDS,
 )
-# customer_id, client_id, ...: an owner only when it names a person (extractor.parser).
+# customer_id, client_id, tenant_id, ...: an owner only when it names a person
+# (extractor.parser).
 
 _ENV_PATH = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -580,7 +580,7 @@ def _decide_cell_policy(row: dict[str, Any], role: str) -> tuple[str, str, float
         or "role" in request_model
     )
 
-    # Owned by a person (owner_id / user_id / tenant_id), named by its id: private data,
+    # Owned by a person (owner_id / user_id / customer_id ...), named by its id: private data,
     # even when the code forgot to ask for a login. Authored content (author_id) is not.
     privately_owned = bool(
         ownership_field
@@ -588,20 +588,25 @@ def _decide_cell_policy(row: dict[str, Any], role: str) -> tuple[str, str, float
         and not ownership_parent
         and ownership_field not in AUTHOR_OWNERSHIP_FIELDS
     )
+    # Owned through a parent (a Note through its Project's owner_id), named by its id: also
+    # private, even on a route that forgot the login. Otherwise "no login, so public" would
+    # make a leak of someone's note green.
+    owned_via_parent = bool(ownership_field and path_params and ownership_parent)
 
     if role == "anon":
         if requires_auth or is_admin_only:
             return ("DENY", f"Route {route_path} requires an authenticated user.", 0.98)
-        if privately_owned:
+        if privately_owned or owned_via_parent:
+            whose = f"is owned via {ownership_parent}" if owned_via_parent else f"has {ownership_field}"
             return (
                 "DENY",
-                f"{VERIFY_TAG} {obj_name} has {ownership_field}, so it belongs to a user, but "
+                f"{VERIFY_TAG} {obj_name} {whose}, so it belongs to a user, but "
                 f"{route_path} asks for no login; someone who is not logged in should not {action} it.",
-                0.65,
+                0.65 if privately_owned else 0.60,
             )
         return ("ALLOW", f"Route {route_path} does not require authentication.", 0.9)
 
-    if not requires_auth and not is_admin_only and not privately_owned:
+    if not requires_auth and not is_admin_only and not privately_owned and not owned_via_parent:
         # Anyone may call it without logging in, so the code treats it as public: a
         # logged-in user may too (otherwise a public page would turn into a red cell).
         return (

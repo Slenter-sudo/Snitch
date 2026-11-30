@@ -15,7 +15,6 @@ from pydantic import BaseModel
 OWNERSHIP_FIELD_CANDIDATES = (
     "owner_id",
     "user_id",
-    "tenant_id",
     "author_id",
     "creator_id",
     "created_by",
@@ -32,12 +31,15 @@ PERSON_FIELD_CANDIDATES = (
     "buyer_id",
     "person_id",
     "profile_id",
+    "tenant_id",  # a tenant is usually a company (colleagues share it): see below
 )
 _USER_LIKE_FIELDS = {"email", "password", "password_hash", "hashed_password", "username", "login"}
-# Words that name a company as often as a person (a B2B app's client, a bank account).
-# Without a model in the code to tell, they are NOT taken as a person: a missed hole is
-# better than a red cell for colleagues who share their company's data on purpose.
-_COMPANY_OR_PERSON_WORDS = {"client", "account"}
+# Words that name a company as often as a person (a B2B app's client, a bank account, a
+# SaaS app's tenant). Without a model in the code to tell, they are NOT taken as a person:
+# a missed hole is better than a red cell for colleagues who share their company's data on
+# purpose. The engine's company check still turns such an object red when the app itself
+# shows it keeps the companies apart.
+_COMPANY_OR_PERSON_WORDS = {"client", "account", "tenant"}
 # Fields that may name the COMPANY an object belongs to (B2B apps). The code alone cannot
 # tell "each user has their own company" from "colleagues share one", so the engine decides
 # at scan time: it compares the field on the two test users' objects (engine/core.py
@@ -53,6 +55,7 @@ COMPANY_FIELD_CANDIDATES = (
     "team_id",
     "business_id",
     "firm_id",
+    "tenant_id",
 )
 
 
@@ -91,13 +94,23 @@ REQUEST_DTO_SUFFIXES = ("Body", "Request", "Response", "Schema", "Create", "Upda
 PYDANTIC_BASE_NAMES = {"BaseModel", "SQLModel"}
 ORM_BASE_NAMES = {"Base", "DeclarativeBase", "SQLModel"}
 PATH_PARAM_PATTERN = re.compile(r"\{([^{}:]+)(?::[^{}]+)?\}")
+# Never app code, at any depth (a folder with pyvenv.cfg is a virtualenv too, any name).
 IGNORED_REPO_DIRS = {
     ".git",
     "__pycache__",
     "venv",
     ".venv",
-    "env",
     "tests",
+    "node_modules",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
+    "site-packages",
+}
+# Snitch's own folders: skipped only when Snitch scans its own repo (`--repo .`, the demo
+# app). In any other repo a package may well be called contracts/, engine/ or demo/.
+SNITCH_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SNITCH_OWN_DIRS = {
     "extractor",
     "inference",
     "provisioner",
@@ -110,8 +123,64 @@ IGNORED_REPO_DIRS = {
     "demo_apps",  # second demo apps: scan them with --repo demo_apps/<name>
     "evaluation",
     "output",
-    "node_modules",
 }
+
+
+# Files every copy of Snitch has. An app may well have a cli.py or an extractor/parser.py
+# of its own, so a folder counts as a copy of Snitch only with all of them, and a cli.py
+# that names Snitch.
+SNITCH_SIGNATURE = (
+    "cli.py",
+    os.path.join("extractor", "parser.py"),
+    os.path.join("inference", "agent.py"),
+    os.path.join("engine", "core.py"),
+    os.path.join("provisioner", "core.py"),
+    os.path.join("oracle", "verdict.py"),
+)
+
+
+def _is_snitch_copy(folder: str) -> bool:
+    """True if folder is a copy of Snitch (its demo apps are not the scanned app)."""
+    if not all(os.path.isfile(os.path.join(folder, rel)) for rel in SNITCH_SIGNATURE):
+        return False
+    try:
+        with open(os.path.join(folder, "cli.py"), "r", encoding="utf-8", errors="replace") as f:
+            return "Snitch" in f.read()
+    except OSError:
+        return False
+
+
+def _skip_dir(parent: str, name: str) -> bool:
+    """True for a folder that never holds the scanned app's code (see the sets above)."""
+    if name in IGNORED_REPO_DIRS:
+        return True
+    if name.startswith("."):
+        # Hidden folders hold tools' files, not the app: .git, .idea, and .claude/worktrees,
+        # where Claude Code keeps whole copies of the repo (with their own demo apps).
+        return True
+    if os.path.isfile(os.path.join(parent, name, "pyvenv.cfg")):
+        return True  # a virtualenv, whatever it is called (env/, .env-3.12/, ...)
+    if _is_snitch_copy(os.path.join(parent, name)):
+        return True  # another copy of Snitch inside the repo: its demo apps are not this app
+    same_as_snitch = os.path.normcase(os.path.abspath(parent)) == os.path.normcase(SNITCH_ROOT)
+    return same_as_snitch and name in SNITCH_OWN_DIRS
+
+
+def _walk_repo(top: str, snitch_copies: list[str] | None = None):
+    """os.walk over the folders that may hold the app's code, in a stable order.
+
+    Copies of Snitch it skips (outside hidden folders) are added to snitch_copies, if given,
+    so the console can say why their apps were not looked at.
+    """
+    for root, dirs, files in os.walk(top):
+        kept = []
+        for name in sorted(dirs):
+            if not _skip_dir(root, name):
+                kept.append(name)
+            elif snitch_copies is not None and _is_snitch_copy(os.path.join(root, name)):
+                snitch_copies.append(os.path.join(root, name))
+        dirs[:] = kept
+        yield root, dirs, files
 
 
 class ExtractionError(RuntimeError):
@@ -554,8 +623,7 @@ def _parse_repo_files(candidate_file: str, repo_abs: str) -> list[tuple[str, ast
     for top in dict.fromkeys([candidate_dir, os.path.abspath(repo_abs)]):
         if not os.path.isdir(top):
             continue
-        for root, dirs, files in os.walk(top):
-            dirs[:] = sorted(d for d in dirs if d not in IGNORED_REPO_DIRS)
+        for root, _dirs, files in _walk_repo(top):
             for filename in sorted(files):
                 if not filename.endswith(".py"):
                     continue
@@ -1251,10 +1319,9 @@ class _RouterMap:
         return key, prefix, deps
 
 
-def _ast_extract_from_candidate(
-    candidate: str, repo_abs: str, output_file: str
-) -> dict[str, Any] | None:
-    """Extract app metadata, models, and routes statically from a FastAPI file via AST."""
+def _ast_extract_from_candidate(candidate: str, repo_abs: str) -> dict[str, Any] | None:
+    """Extract app metadata, models, and routes statically from a FastAPI file via AST
+    (facts.json as a dict; extract_from_repo writes the one it picks)."""
     parsed_files = _parse_repo_files(candidate, repo_abs)
     if not parsed_files:
         return None
@@ -1442,25 +1509,25 @@ def _ast_extract_from_candidate(
             )
 
     entry = os.path.relpath(candidate, repo_abs).replace("\\", "/")
-    print("Launching the static route extractor")
     facts: dict[str, Any] = {
         "app": {"framework": "fastapi", "entry": entry},
         "models": models_data,
         "routes": routes_data,
     }
-    return _write_facts(facts, output_file)
+    return facts
 
 
 def extract_from_repo(
     repo_path: str, output_file: str = "output/facts.json"
 ) -> dict[str, Any]:
     """Discover a FastAPI app in repo_path statically via AST; raise ExtractionError if none."""
+    print("Launching the static route extractor")
     repo_abs = os.path.abspath(repo_path)
     candidates: list[str] = []
+    snitch_copies: list[str] = []
 
     if os.path.isdir(repo_abs):
-        for root, dirs, files in os.walk(repo_abs):
-            dirs[:] = sorted(d for d in dirs if d not in IGNORED_REPO_DIRS)
+        for root, _dirs, files in _walk_repo(repo_abs, snitch_copies):
             for filename in sorted(files):
                 if not filename.endswith(".py"):
                     continue
@@ -1474,11 +1541,36 @@ def extract_from_repo(
             p,
         )
     )
+    if snitch_copies:
+        print(
+            "Note: skipped a copy of Snitch in "
+            + ", ".join(os.path.relpath(p, repo_abs).replace("\\", "/") + "/" for p in snitch_copies)
+            + " (its demo apps are not the app to scan; to scan one, pass its folder as --repo)"
+        )
 
+    # The first app (main.py / app.py first) that has routes; an app with none (a FastAPI()
+    # in a settings file, say) is used only when no app has any.
+    chosen: dict[str, Any] | None = None
+    chosen_file: str | None = None
     for candidate in candidates:
-        facts = _ast_extract_from_candidate(candidate, repo_abs, output_file)
-        if facts is not None:
-            return facts
+        facts = _ast_extract_from_candidate(candidate, repo_abs)
+        if facts is None:
+            continue
+        if chosen is None or (not chosen["routes"] and facts["routes"]):
+            chosen, chosen_file = facts, candidate
+        if chosen["routes"]:
+            break
+
+    if chosen is not None:
+        others = [c for c in candidates if c != chosen_file]
+        if others:
+            rel = lambda p: os.path.relpath(p, repo_abs).replace("\\", "/")  # noqa: E731
+            print(
+                f"Note: {len(candidates)} FastAPI apps in {repo_path}; scanning {rel(chosen_file)}. "
+                f"Not scanned: {', '.join(rel(p) for p in others)} "
+                "(to scan one of them, pass its folder as --repo)"
+            )
+        return _write_facts(chosen, output_file)
 
     # Never fall back to a built-in sample app here: the scan would then report on routes
     # that do not exist in the scanned code. build_mock_target() stays for tests.

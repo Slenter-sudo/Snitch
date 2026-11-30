@@ -1,7 +1,10 @@
+import ast
 import json
 import os
 import re
+import shlex
 import sys
+import textwrap
 from collections.abc import Iterable
 from dataclasses import replace
 from http.cookiejar import CookieJar, DefaultCookiePolicy
@@ -483,20 +486,33 @@ def preflight(
     tokens: dict[str, str] | Iterable[str] | str | None = None,
     tokens_file: str | os.PathLike[str] | None = None,
     repo_path: str | None = None,
+    admin_email: str | None = None,
+    admin_password: str | None = None,
 ) -> None:
     """Cheap checks before anything slow or paid (like the LLM): the app answers at all,
-    and the tokens given (if any) are well formed. Raises ProvisionError."""
-    resolve_tokens(tokens=tokens, tokens_file=tokens_file)  # format, both users, not the same
+    the tokens given (if any) are well formed, and the admin login (if given) works.
+    Raises ProvisionError."""
+    if bool(admin_email) != bool(admin_password):
+        raise ProvisionError("give both --admin-email and --admin-password, or neither")
+    parsed_tokens = resolve_tokens(tokens=tokens, tokens_file=tokens_file)  # format, both users, not the same
+    # The scan logs the admin in only when no admin token was given (provisioner.provision).
+    check_admin = bool(admin_email) and not (parsed_tokens and "admin" in parsed_tokens)
     normalized_url = _normalize_base_url(base_url)
     for candidate_url in _candidate_urls(normalized_url):
-        try:
-            with httpx.Client(base_url=candidate_url, timeout=5) as probe_client:
+        with httpx.Client(base_url=candidate_url, timeout=5) as probe_client:
+            try:
                 probe_client.get("/")  # any HTTP answer (even 404) means the app is there
-            return
-        except httpx.ConnectError:
-            continue
-        except httpx.HTTPError:
-            return  # it answered something (a timeout on "/" is not "nothing is there")
+            except httpx.ConnectError:
+                continue
+            except httpx.HTTPError:
+                pass  # it answered something (a timeout on "/" is not "nothing is there")
+            if check_admin:
+                # A wrong admin password is found now, not after the LLM spent its tokens.
+                try:
+                    login(probe_client, str(admin_email), str(admin_password), "admin")
+                except httpx.HTTPError as exc:
+                    raise ProvisionError(f"login as admin failed: {exc}") from exc
+        return
     raise _unreachable(normalized_url, repo_path)
 
 
@@ -509,15 +525,20 @@ def _build_curl_cmd(
     has_auth: bool,
     json_body: dict[str, Any] | None = None,
 ) -> str:
-    """Format a reproducible curl command with placeholder auth tokens."""
+    """Format a reproducible curl command with placeholder auth tokens.
+
+    The URL and the body are shell-quoted: the path comes from the scanned code, and a
+    route like /files/$(rm -rf ~)/{id} must not run when someone pastes the line. A plain
+    URL is left as it is (shlex.quote only adds quotes when they are needed).
+    """
     auth_flag = f" -H 'Authorization: Bearer <{role}_token>'" if has_auth else ""
     body_flag = (
         # Without the Content-Type header curl sends form data and the app answers 422.
-        f" -H 'Content-Type: application/json' -d '{json.dumps(json_body, separators=(',', ':'))}'"
+        f" -H 'Content-Type: application/json' -d {shlex.quote(json.dumps(json_body, separators=(',', ':')))}"
         if json_body is not None
         else ""
     )
-    return f"curl -X {method} {normalized_url}{resolved_path}{auth_flag}{body_flag}"
+    return f"curl -X {method} {shlex.quote(normalized_url + resolved_path)}{auth_flag}{body_flag}"
 
 
 def _create_isolated_user(
@@ -666,7 +687,8 @@ def _verify_role_change_via_get(
                     parsed = None
                 found_role = _extract_role_from_user_payload(parsed, target_id)
                 if found_role is not None:
-                    return found_role == "admin"
+                    # "ADMIN", "Admin": apps store the role in any case (an enum's name, say).
+                    return found_role.strip().lower() == "admin"
                 if use_access and candidate_path in admin_only:
                     return True  # the fresh token opens a route only admins may open
             elif verify_resp["status"] == 403 and use_access and candidate_path in admin_only:
@@ -1179,6 +1201,11 @@ def _company_field(owner_seed: PlantedObject, other_seed: PlantedObject) -> tupl
     return None
 
 
+# Company fields whose very name says the companies are kept apart: one tenant of a SaaS
+# app never sees another tenant's data (that is what a tenant is). Two test users in
+# different tenants need no list to prove it; colleagues in one tenant still share.
+KEPT_APART_BY_NAME = {"tenant_id"}
+
 # A list of only the viewer's own objects ("my vacancies"): it shows each user only their
 # own, so it looks like a border between companies even when the objects are public.
 _PERSONAL_LIST_WORDS = {"my", "mine", "me", "own", "self", "personal", "posted", "created"}
@@ -1208,6 +1235,58 @@ def _is_personal_list(route: str) -> bool:
     return bool(words & _PERSONAL_LIST_WORDS)
 
 
+# Fields a list compares to keep only the viewer's OWN objects (who posted / made it).
+_PERSON_FILTER_NAMES = {"owner_id", "user_id", "author_id", "creator_id", "owner", "author", "creator", "by"}
+# Words of a company field: a list that compares one of them keeps companies apart.
+_COMPANY_WORDS = ("company", "tenant", "org", "client", "account", "workspace", "team", "business", "firm")
+
+
+def _list_filters_by_person(
+    route: str, facts: dict[str, Any] | None, repo_path: str | None, company_field: str
+) -> bool:
+    """Does the list's own code visibly keep only the viewer's own objects?
+
+    True when its handler compares a person field (j["by"] == uid, Job.posted_by == me.id,
+    filter_by(created_by=...)) and nothing that names the company. Such a list shows each
+    user only what they posted, which looks like a border between companies but is not
+    one. Code that cannot be read, or that also names the company: False (no change).
+    """
+    from reporter.fixer import extract_route_code
+
+    code = extract_route_code({"route": route, "method": "GET"}, facts, repo_path)
+    if not code:
+        return False
+    try:
+        tree = ast.parse(textwrap.dedent(code))
+    except SyntaxError:
+        return False
+    names: set[str] = set()
+
+    def collect(node: ast.AST) -> None:
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Name):
+                names.add(sub.id.lower())
+            elif isinstance(sub, ast.Attribute):
+                names.add(sub.attr.lower())
+            elif isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                names.add(sub.value.lower())
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Compare):
+            collect(node)
+        elif isinstance(node, ast.Call):  # .filter_by(created_by=me.id)
+            for kw in node.keywords:
+                if kw.arg:
+                    names.add(kw.arg.lower())
+                    collect(kw.value)
+    if company_field.lower() in names or any(w in n for n in names for w in _COMPANY_WORDS):
+        return False
+    return any(
+        n in _PERSON_FILTER_NAMES or (n.endswith("_by") and n not in ("order_by", "group_by", "sort_by"))
+        for n in names
+    )
+
+
 def _more_pages(body: str) -> bool:
     """Does a list's answer say it is one page of more (next link, has_more, total > shown)?"""
     try:
@@ -1235,6 +1314,8 @@ def _app_keeps_companies_apart(
     facts: dict[str, Any] | None,
     normalized_url: str,
     client: httpx.Client | None,
+    company_field: str = "",
+    repo_path: str | None = None,
 ) -> bool | None:
     """Has the app itself shown a border between the two companies?
 
@@ -1244,7 +1325,8 @@ def _app_keeps_companies_apart(
     False: some list shows both objects to someone (the objects are shared or public, like
     jobs on a job board).
     None: nothing to learn. A list only of the viewer's own objects (/jobs/mine) is not
-    looked at for proof, and one page of a longer list proves nothing: a page shows the
+    looked at for proof, nor one whose code keeps only what the viewer posted
+    (_list_filters_by_person), and one page of a longer list proves nothing: a page shows the
     same objects to everyone, so it fails the both-ways test, and a reply that says there
     are more pages (next, has_more, total > shown) is not taken as proof either.
     """
@@ -1254,7 +1336,7 @@ def _app_keeps_companies_apart(
     own = {"owner": owner_seed.secret, "other": other_seed.secret}
     proof = False
     for route in _list_routes(obj_name, cells, facts):
-        personal = _is_personal_list(route)
+        personal = _is_personal_list(route) or _list_filters_by_person(route, facts, repo_path, company_field)
         apart_here = True
         for role, token in (*viewers.items(), ("anon", None)):
             reply = send(token=token, method="GET", path=route, base_url=normalized_url, client=client)
@@ -1281,6 +1363,7 @@ def _company_scope(
     facts: dict[str, Any] | None,
     normalized_url: str = "",
     client: httpx.Client | None = None,
+    repo_path: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
     """B2B apps: an object with no person owner but a company field (Invoice.client_id).
 
@@ -1330,11 +1413,14 @@ def _company_scope(
         split = not same_id(a, b)
         apart = (
             _app_keeps_companies_apart(
-                obj_name, by_role["owner"], by_role["other"], session, cells, facts, normalized_url, client
+                obj_name, by_role["owner"], by_role["other"], session, cells, facts, normalized_url, client,
+                company_field=field_name, repo_path=repo_path,
             )
             if split
             else None
         )
+        if split and apart is None and field_name in KEPT_APART_BY_NAME:
+            apart = True  # tenants are kept apart by definition; a list showing both still says no
         decided[obj_name] = (split, field_name, a, b, apart)
 
     if not decided:
@@ -1361,8 +1447,13 @@ def _company_scope(
                 "intended": "DENY",
                 "reason": (
                     f"The two test users' {obj_name}s got different {field_name} values ({a} and {b}), "
-                    f"and the app's own list shows each company only its own {obj_name}s: a user of "
-                    f"another company must not {action} one. [company check]"
+                    + (
+                        "and one tenant must never see another's data: a user of another tenant "
+                        if field_name in KEPT_APART_BY_NAME
+                        else f"and the app's own list shows each company only its own {obj_name}s: a user of "
+                        "another company "
+                    )
+                    + f"must not {action} one. [company check]"
                 ),
                 "confidence": 0.85,
             }
@@ -1393,7 +1484,9 @@ def _company_scope(
         out.append(cell)
 
     for obj_name, (split, field_name, a, b, apart) in decided.items():
-        if split and apart:
+        if split and apart and field_name in KEPT_APART_BY_NAME:
+            what = f"different tenants ({a} and {b}), which are kept apart"
+        elif split and apart:
             what = f"different companies ({a} and {b}), and its list keeps them apart"
         elif split:
             what = (
@@ -1640,7 +1733,7 @@ def run_engine(
         # B2B: objects that belong to a company (Invoice.client_id). Decided from what the
         # app put on the two test users' objects, before anything is tested.
         cells, company_fields = _company_scope(
-            cells, session, loaded_facts, normalized_url, active_client
+            cells, session, loaded_facts, normalized_url, active_client, repo_path=repo_path
         )
 
         # Objects whose single-object read is DENY for "other": they are private, so no

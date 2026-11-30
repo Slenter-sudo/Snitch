@@ -74,7 +74,7 @@ On Windows this setting stays on in that window. To go back to the vulnerable ve
 
 Run step 2 again: now every square that was red turns green.
 
-The scan itself takes under a second, so the page shows the results 0.15 s apart to make them easy to follow. Add `--pace 0` for the real speed, `--no-open` if you want to open the link yourself, or `--no-live` to only print the result.
+The requests themselves take under a second, so the page shows the results 0.15 s apart to make them easy to follow. With an LLM key the whole run takes longer: deciding who may do what and writing the fix suggestions took 10 to 60 seconds per demo app (`evaluation/results.md`); `--matrix` skips the first part. Add `--pace 0` for the real speed, `--no-open` if you want to open the link yourself, or `--no-live` to only print the result.
 
 **Using your own tokens.** If the app's sign-up can't be driven by code, give Snitch two existing users' tokens instead. It skips sign-up, still plants its own objects, and skips role changes so your real accounts keep their roles.
 
@@ -84,7 +84,7 @@ The scan itself takes under a second, so the page shows the results 0.15 s apart
 python cli.py run --repo . --url :8000 --tokens userA=<token> userB=<token>
 ```
 
-Before anything slow or paid (the LLM), Snitch checks that the app answers at `--url` and that the tokens are well formed (two, different), so a typo costs no LLM tokens.
+Before anything slow or paid (the LLM), Snitch checks that the app answers at `--url`, that the tokens are well formed (two, different), and that the admin login works if you gave one, so a typo costs no LLM tokens.
 
 You can also add `admin=<token>`, put the same `KEY=VALUE` lines (or a JSON object) in a file and pass `--tokens-file`, or set `SNITCH_TOKENS`. If the app answers 401 when Snitch plants its objects with a token, the scan stops and says which token was not accepted. It also stops when userA and userB turn out to be the same account (the same token twice, or two logins of one user), because then every "other" square would be the owner reading their own data. A token that stops working later turns its squares grey, and the console warns you.
 
@@ -124,9 +124,9 @@ The scan writes these files to `output/` (Git ignores this folder):
 
 ## Objects that belong to a company (B2B)
 
-In a B2B app an invoice often has `client_id` or `company_id` instead of a person's `owner_id`: it belongs to a company, and colleagues of that company may share it. The code alone cannot tell "each user has their own company" from "colleagues share one", so Snitch looks at what the app put on its two test users' objects while it scans (the "company check" lines in the console):
+In a B2B app an invoice often has `client_id`, `company_id` or `tenant_id` instead of a person's `owner_id`: it belongs to a company, and colleagues of that company may share it. The code alone cannot tell "each user has their own company" from "colleagues share one", so Snitch looks at what the app put on its two test users' objects while it scans (the "company check" lines in the console):
 
-- **Different companies, and the app keeps them apart** (its list, like `GET /invoices`, shows each user only their own company's objects): another company's user must not use the object, so a missing company check is red. Fix suggestions then compare companies (`invoice.client_id != me.client_id`), never the company with the user's id.
+- **Different companies, and the app keeps them apart** (its list, like `GET /invoices`, shows each user only their own company's objects): another company's user must not use the object, so a missing company check is red. A list that only shows what the viewer posted is no proof: neither `/jobs/mine` nor a plain `GET /jobs` whose code compares who posted the object (`job.posted_by == me.id`) and not the company. Different tenants (`tenant_id`) need no list: one tenant never sees another's data, so the hole is red anyway (unless a list shows both tenants' objects). Fix suggestions then compare companies (`invoice.client_id != me.client_id`), never the company with the user's id.
 - **Different companies, but nothing shows the app keeps them apart** (the list shows both, or there is no list): nothing changes. Objects of different companies can be public on purpose, like jobs on a job board.
 - **The same company** (the test users are colleagues): reading each other's objects is allowed; a change the app lets a colleague make is grey (maybe meant, maybe a hole), never red, while a refusal is still green.
 
@@ -148,8 +148,8 @@ python -m pytest
 - Fix suggestions are one line each. With an LLM key they come from `SNITCH_FIX_MODEL` (or, if that is not set, the same model as `SNITCH_LLM_MODEL`); without a key, from simple rules. The LLM is sent the route's code and the server's answer, so with `--tokens` on a real app it may see real data.
 - Test users are created through `POST /signup` and `POST /login` with an email and a password. Apps that sign up another way need `--tokens`.
 - Object ids can be numbers or strings (UUIDs, slugs), as long as the app's answer has them under `id`.
-- Whose an object is: `owner_id`, `user_id`, `tenant_id`, `author_id` and the like. Fields like `customer_id`, `client_id`, `member_id` or `account_id` count too, but only when they name a person: the app has no model of that name (a shop's `customer_id` is the user), or that model looks like a user (it has an email or password). `client_id` pointing to a company (`Client(name, vat)`) is not an owner, so colleagues of one company reading each other's invoices are not red. `client_id` and `account_id` without any such model in the code are not taken as an owner either (they name a company as often as a person); with the LLM it may still decide they are.
-- In a repository with several FastAPI services, only the scanned app's routers count; another service's routers are skipped, and the console names them.
+- Whose an object is: `owner_id`, `user_id`, `author_id` and the like. Fields like `customer_id`, `client_id`, `member_id`, `account_id` or `tenant_id` count too, but only when they name a person: the app has no model of that name (a shop's `customer_id` is the user), or that model looks like a user (it has an email or password). `client_id` pointing to a company (`Client(name, vat)`) is not an owner, so colleagues of one company reading each other's invoices are not red. `client_id`, `account_id` and `tenant_id` without any such model in the code are not taken as an owner either (they name a company as often as a person): the company check above decides, so colleagues of one tenant reading each other's invoices are not red. With the LLM it may still decide they are owners.
+- In a repository with several FastAPI apps, Snitch scans one: the first `main.py` / `app.py` (else the first file) that has routes, and the console names the others. To scan another one, pass its folder as `--repo`. Only the scanned app's routers count; another service's routers are skipped, and the console names them too.
 - If a normal user may not create an object (hiring is for managers only, say) and you passed the admin login, the admin creates it, so the tests on it (changing a salary) still run.
 - Routes with more than one id in the path (like `/projects/{project_id}/notes/{id}`) stay grey.
 - Only FastAPI apps are supported. Routes on `APIRouter`s are found with their prefixes (`APIRouter(prefix=...)`, `include_router(..., prefix=...)`, routers in other files, also outside the app's folder, and routers inside routers; `FastAPI(dependencies=[...])` counts for every route) when the prefix is written as plain text in the code; a prefix built at run time (from a setting, say) is not. A router that is never included in the app is skipped, because the app does not serve its routes, and the console says so (unless routers are included in a way Snitch cannot follow, like a loop; then all are kept, with a warning). If Snitch still calls a wrong path and the app answers 404, Snitch repeats the request as the object's owner: if the owner gets 404 too, the square stays grey, never green.
